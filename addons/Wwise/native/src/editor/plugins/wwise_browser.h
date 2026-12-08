@@ -53,12 +53,22 @@ private:
 	String sanitize_name(const String& p_name);
 	bool has_aux_busses(const Array& p_bus_array);
 
+	// BCI (BROKE-290): the three project actions moved out of this panel into
+	// Broken Cadence's Sound Bank Interfaces tab, which calls them as
+	// WwiseBrowser.refresh_project() / generate_soundbanks() /
+	// generate_wwise_ids() (static, bound below). They run on the always-present
+	// plugin instance, so they work whether or not the panel is shown.
+	static WwiseBrowser* instance;
+	static bool _static_refresh_project();
+	static bool _static_generate_soundbanks();
+	static bool _static_generate_wwise_ids();
+
 public:
 	static constexpr const char* SHOW_SETTING = "wwise/editor/show_wwise_browser";
 
 	virtual void _enter_tree() override;
 	virtual void _exit_tree() override;
 	void _on_refresh_project_button_up();
-	void _on_generate_soundbanks_button_up();
+	bool _on_generate_soundbanks_button_up();
 	void _on_generate_ids_button_up();
 };

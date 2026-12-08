@@ -1,9 +1,42 @@
 #include "wwise_browser.h"
 
-void WwiseBrowser::_bind_methods() { ClassDB::bind_method(D_METHOD("populate_tree"), &WwiseBrowser::populate_tree); }
+WwiseBrowser* WwiseBrowser::instance = nullptr;
+
+void WwiseBrowser::_bind_methods()
+{
+	ClassDB::bind_method(D_METHOD("populate_tree"), &WwiseBrowser::populate_tree);
+	ClassDB::bind_static_method("WwiseBrowser", D_METHOD("refresh_project"), &WwiseBrowser::_static_refresh_project);
+	ClassDB::bind_static_method(
+			"WwiseBrowser", D_METHOD("generate_soundbanks"), &WwiseBrowser::_static_generate_soundbanks);
+	ClassDB::bind_static_method("WwiseBrowser", D_METHOD("generate_wwise_ids"), &WwiseBrowser::_static_generate_wwise_ids);
+}
+
+bool WwiseBrowser::_static_refresh_project()
+{
+	if (instance == nullptr || WwiseProjectInfo::get_singleton() == nullptr)
+		return false;
+	instance->_on_refresh_project_button_up();
+	return true;
+}
+
+bool WwiseBrowser::_static_generate_soundbanks()
+{
+	if (instance == nullptr)
+		return false;
+	return instance->_on_generate_soundbanks_button_up();
+}
+
+bool WwiseBrowser::_static_generate_wwise_ids()
+{
+	if (instance == nullptr || WwiseProjectInfo::get_singleton() == nullptr)
+		return false;
+	instance->_on_generate_ids_button_up();
+	return true;
+}
 
 void WwiseBrowser::_enter_tree()
 {
+	instance = this;
 	Ref<EditorSettings> settings = EditorInterface::get_singleton()->get_editor_settings();
 	if (settings.is_valid())
 	{
@@ -36,6 +69,8 @@ void WwiseBrowser::_exit_tree()
 		settings->disconnect("settings_changed", callable_mp(this, &WwiseBrowser::_on_editor_settings_changed));
 	}
 	remove_panel();
+	if (instance == this)
+		instance = nullptr;
 }
 
 bool WwiseBrowser::is_panel_enabled() const
@@ -95,25 +130,9 @@ void WwiseBrowser::create_panel(bool p_populate_now)
 	VBoxContainer* top_vbox_container = memnew(VBoxContainer);
 	parent_vbox_container->add_child(top_vbox_container);
 
-	HBoxContainer* button_hbox_container = memnew(HBoxContainer);
-
-	Button* refresh_button = memnew(Button);
-	refresh_button->set_text("Refresh Project");
-	refresh_button->connect("button_up", callable_mp(this, &WwiseBrowser::_on_refresh_project_button_up));
-	button_hbox_container->add_child(refresh_button);
-
-	Button* generate_soundbanks_button = memnew(Button);
-	generate_soundbanks_button->set_text("Generate SoundBanks");
-	generate_soundbanks_button->connect(
-			"button_up", callable_mp(this, &WwiseBrowser::_on_generate_soundbanks_button_up));
-	button_hbox_container->add_child(generate_soundbanks_button);
-
-	Button* generate_wwise_ids_button = memnew(Button);
-	generate_wwise_ids_button->set_text("Generate Wwise IDs");
-	generate_wwise_ids_button->connect("button_up", callable_mp(this, &WwiseBrowser::_on_generate_ids_button_up));
-	button_hbox_container->add_child(generate_wwise_ids_button);
-
-	top_vbox_container->add_child(button_hbox_container);
+	// BCI (BROKE-290): Refresh Project / Generate SoundBanks / Generate Wwise IDs
+	// moved to Broken Cadence's Sound Bank Interfaces tab (see the static
+	// bindings in _bind_methods); this panel keeps the search and the tree.
 
 	LineEdit* search_text = memnew(LineEdit);
 	search_text->set_placeholder("Search...");
@@ -306,20 +325,22 @@ bool WwiseBrowser::has_aux_busses(const Array& p_bus_array)
 
 void WwiseBrowser::_on_refresh_project_button_up() { WwiseProjectInfo::get_singleton()->refresh(); }
 
-void WwiseBrowser::_on_generate_soundbanks_button_up()
+bool WwiseBrowser::_on_generate_soundbanks_button_up()
 {
 	if (!ensure_wwise_connection())
 	{
 		UtilityFunctions::push_error(
 				"WwiseGodot: Failed to connect to Wwise Authoring Application. Retry or update the WAMP Port in Wwise "
 				"Authoring User Preferences and Wwise-Godot Project Settings.");
-		return;
+		return false;
 	}
 
 	if (generate_soundbanks())
 	{
 		UtilityFunctions::print("WwiseGodot: SoundBanks generated successfully.");
+		return true;
 	}
+	return false;
 }
 
 void WwiseBrowser::_on_generate_ids_button_up()
