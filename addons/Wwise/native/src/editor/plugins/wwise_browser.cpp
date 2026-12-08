@@ -4,6 +4,82 @@ void WwiseBrowser::_bind_methods() { ClassDB::bind_method(D_METHOD("populate_tre
 
 void WwiseBrowser::_enter_tree()
 {
+	Ref<EditorSettings> settings = EditorInterface::get_singleton()->get_editor_settings();
+	if (settings.is_valid())
+	{
+		if (!settings->has_setting(SHOW_SETTING))
+		{
+			settings->set_setting(SHOW_SETTING, false);
+		}
+		settings->set_initial_value(SHOW_SETTING, false, false);
+		Dictionary info;
+		info["name"] = SHOW_SETTING;
+		info["type"] = Variant::BOOL;
+		settings->add_property_info(info);
+		settings->connect("settings_changed", callable_mp(this, &WwiseBrowser::_on_editor_settings_changed));
+	}
+
+	if (is_panel_enabled())
+	{
+		// At boot the project refresh (WwiseProjectInfo) fills the tree through
+		// ws_refresh_completed, as upstream did.
+		create_panel(false);
+	}
+}
+
+void WwiseBrowser::_exit_tree()
+{
+	Ref<EditorSettings> settings = EditorInterface::get_singleton()->get_editor_settings();
+	if (settings.is_valid() &&
+			settings->is_connected("settings_changed", callable_mp(this, &WwiseBrowser::_on_editor_settings_changed)))
+	{
+		settings->disconnect("settings_changed", callable_mp(this, &WwiseBrowser::_on_editor_settings_changed));
+	}
+	remove_panel();
+}
+
+bool WwiseBrowser::is_panel_enabled() const
+{
+	Ref<EditorSettings> settings = EditorInterface::get_singleton()->get_editor_settings();
+	return settings.is_valid() && settings->has_setting(SHOW_SETTING) && bool(settings->get_setting(SHOW_SETTING));
+}
+
+void WwiseBrowser::_on_editor_settings_changed()
+{
+	const bool want = is_panel_enabled();
+	if (want && panel == nullptr)
+	{
+		// Turned on after boot: the refresh has already run, fill the tree now.
+		create_panel(true);
+	}
+	else if (!want && panel != nullptr)
+	{
+		remove_panel();
+	}
+}
+
+void WwiseBrowser::remove_panel()
+{
+	if (panel == nullptr)
+		return;
+	WwiseProjectInfo* info = WwiseProjectInfo::get_singleton();
+	if (info && info->is_connected("ws_refresh_completed", callable_mp(this, &WwiseBrowser::populate_tree)))
+	{
+		info->disconnect("ws_refresh_completed", callable_mp(this, &WwiseBrowser::populate_tree));
+	}
+	remove_control_from_bottom_panel(panel);
+	panel->queue_free();
+	panel = nullptr;
+	tree = nullptr;
+	if (data_source)
+	{
+		memdelete(data_source);
+		data_source = nullptr;
+	}
+}
+
+void WwiseBrowser::create_panel(bool p_populate_now)
+{
 	BoxContainer* box_container = memnew(BoxContainer);
 	box_container->set_anchors_preset(Control::LayoutPreset::PRESET_FULL_RECT);
 	box_container->set_h_size_flags(Control::SizeFlags::SIZE_EXPAND_FILL);
@@ -55,9 +131,12 @@ void WwiseBrowser::_enter_tree()
 	WwiseProjectInfo::get_singleton()->connect("ws_refresh_completed", callable_mp(this, &WwiseBrowser::populate_tree));
 
 	add_control_to_bottom_panel(box_container, "Wwise Browser");
+	panel = box_container;
+	if (p_populate_now)
+	{
+		populate_tree();
+	}
 }
-
-void WwiseBrowser::_exit_tree() {}
 
 bool WwiseBrowser::ensure_wwise_connection()
 {
@@ -179,6 +258,8 @@ void WwiseBrowser::process_children(const Array& p_parent, int level)
 
 void WwiseBrowser::populate_tree()
 {
+	if (tree == nullptr)
+		return;
 	if (data_source)
 		memdelete(data_source);
 

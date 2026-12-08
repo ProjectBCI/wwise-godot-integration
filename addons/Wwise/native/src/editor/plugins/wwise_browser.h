@@ -9,6 +9,7 @@
 #include <godot_cpp/classes/editor_file_system.hpp>
 #include <godot_cpp/classes/editor_interface.hpp>
 #include <godot_cpp/classes/editor_plugin.hpp>
+#include <godot_cpp/classes/editor_settings.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/h_box_container.hpp>
 #include <godot_cpp/classes/json.hpp>
@@ -31,6 +32,15 @@ protected:
 private:
 	AkWwiseTreeDataSource* data_source{ nullptr };
 	AkWwiseTree* tree{ nullptr };
+	// BCI (BROKE-290): the "Wwise Browser" bottom panel is opt-in through the
+	// per-user editor setting SHOW_SETTING (default off). Only the panel and its
+	// tree depend on it; the bank watcher, project refresh and the inspector
+	// pickers are separate editor plugins and always run.
+	Control* panel{ nullptr };
+	void create_panel(bool p_populate_now);
+	void remove_panel();
+	bool is_panel_enabled() const;
+	void _on_editor_settings_changed();
 	String filter;
 	WwiseObjectType wwise_object_type;
 	String output;
@@ -44,6 +54,8 @@ private:
 	bool has_aux_busses(const Array& p_bus_array);
 
 public:
+	static constexpr const char* SHOW_SETTING = "wwise/editor/show_wwise_browser";
+
 	virtual void _enter_tree() override;
 	virtual void _exit_tree() override;
 	void _on_refresh_project_button_up();
