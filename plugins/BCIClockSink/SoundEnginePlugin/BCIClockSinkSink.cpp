@@ -94,7 +94,8 @@ namespace
 // tries again later. Anything else: AK_NotCompatible, the engine falls back.
 AKRESULT InitFailureResult(HRESULT hr)
 {
-    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_DEVICE_IN_USE || hr == AUDCLNT_E_SERVICE_NOT_RUNNING)
+    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_DEVICE_IN_USE || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED)   // seen while an endpoint is torn down (device change)
         return AK_Fail;
     return AK_NotCompatible;
 }
