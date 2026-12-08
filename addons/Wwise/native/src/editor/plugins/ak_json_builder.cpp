@@ -121,7 +121,30 @@ void AkJSONBuilder::serialise_metadata(const MetadataType* p_metadata, WwiseObje
 	{
 		AkAutoLock<CAkLock> scoped_lock(ak_lock);
 		Array work_unit = build_folder_hierarchy(path, p_get_root_func());
-		if (!is_duplicate(work_unit, name))
+		// BCI (BROKE-290): the workers run in parallel, so a child (e.g. an aux bus
+		// under a bus) can arrive before its parent. build_folder_hierarchy then
+		// makes a name-only placeholder for the parent, and is_duplicate used to
+		// drop the real parent when it came: whichever bus lost that race ended up
+		// with no path/type/guid and was never updated, a different one each run.
+		// Take the placeholder's place instead, keeping the children it holds.
+		int64_t placeholder = -1;
+		for (int64_t i = 0; i < work_unit.size(); i++)
+		{
+			Ref<WwiseTreeObject> existing = work_unit[i];
+			if (existing.is_valid() && existing->get_name() == name && existing->get_guid().is_empty())
+			{
+				placeholder = i;
+				break;
+			}
+		}
+		if (placeholder >= 0)
+		{
+			Ref<WwiseTreeObject> existing = work_unit[placeholder];
+			object->set_children(existing->get_children());
+			work_unit[placeholder] = object;
+			WwiseProjectInfo::get_singleton()->objects_to_update.push_back(object);
+		}
+		else if (!is_duplicate(work_unit, name))
 		{
 			work_unit.push_back(object);
 			WwiseProjectInfo::get_singleton()->objects_to_update.push_back(object);
