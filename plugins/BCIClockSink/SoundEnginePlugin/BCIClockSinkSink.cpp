@@ -36,12 +36,21 @@ time of any engine sample is:
     device_pos_qpc + (sample's stream frame - device_pos_frames) / rate.
 
 Device handling:
+- Primary output only: as a secondary output Init returns AK_NotCompatible.
 - A default render-device change (BCIClockSinkDeviceWatch) makes the next
   IsDataNeeded return AK_Fail; the engine terms the sink and inits it again,
   which opens the new default device under a new ring session id.
 - No render endpoint at all: Init returns AK_DeviceNotCompatible and the engine
   falls back to its dummy sink.
+- Transient WASAPI failures (device invalidated / in use, audio service not
+  running) return AK_Fail so the engine retries; any other failure returns
+  AK_NotCompatible so the engine falls back to its default sink.
 - Non-Windows: Init returns AK_NotCompatible.
+
+COM: Init and Term may run on different threads, so the sink never calls
+CoInitializeEx/CoUninitialize on the caller's thread (that could force an
+apartment on, or tear COM down under, the game's main thread). It keeps the
+process MTA alive with CoIncrementMTAUsage instead.
 *******************************************************************************/
 
 #include "BCIClockSinkSink.h"
@@ -60,6 +69,8 @@ Device handling:
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <ksmedia.h>
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 #endif
 
 #include <cstring>
@@ -76,6 +87,20 @@ AK::IAkPluginParam* CreateBCIClockSinkSinkParams(AK::IAkPluginMemAlloc* in_pAllo
 
 AK_IMPLEMENT_PLUGIN_FACTORY(BCIClockSinkSink, AkPluginTypeSink, BCIClockSinkConfig::CompanyID, BCIClockSinkConfig::PluginID)
 
+#if defined(_WIN32)
+namespace
+{
+// Init failure -> engine result. Transient conditions: AK_Fail, the engine
+// tries again later. Anything else: AK_NotCompatible, the engine falls back.
+AKRESULT InitFailureResult(HRESULT hr)
+{
+    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_DEVICE_IN_USE || hr == AUDCLNT_E_SERVICE_NOT_RUNNING)
+        return AK_Fail;
+    return AK_NotCompatible;
+}
+} // namespace
+#endif
+
 BCIClockSinkSink::BCIClockSinkSink()
     : m_pParams(nullptr)
     , m_pAllocator(nullptr)
@@ -89,7 +114,7 @@ BCIClockSinkSink::BCIClockSinkSink()
     , m_iWritten(0)
     , m_iSession(0)
 #if defined(_WIN32)
-    , m_bComOwned(false)
+    , m_mtaCookie(nullptr)
     , m_pEnum(nullptr)
     , m_pWatch(nullptr)
     , m_pDevice(nullptr)
@@ -98,7 +123,6 @@ BCIClockSinkSink::BCIClockSinkSink()
     , m_pClock(nullptr)
     , m_hEvent(nullptr)
     , m_hThread(nullptr)
-    , m_bQuit(false)
     , m_uBufferFrames(0)
     , m_uClockFreq(0)
 #endif
@@ -114,25 +138,35 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     m_pParams = (BCIClockSinkSinkParams*)in_pParams;
     m_pAllocator = in_pAllocator;
     m_pContext = in_pCtx;
+
+    // The ring has one writer: this sink must never run as a secondary output.
+    if (!in_pCtx->IsPrimary())
+        return AK_NotCompatible;
+
     m_uFrameSize = in_pCtx->GlobalContext()->GetMaxBufferLength();
     m_uRate = in_pCtx->GlobalContext()->GetSampleRate();
     const AkUInt32 rate = m_uRate;
 
+    // Ask for stereo. The engine still hands Consume() its native deinterleaved
+    // float buffers; Consume interleaves for WASAPI (as the SDK's AkSinkXAudio does).
     AkChannelConfig channelConfig;
     channelConfig.SetStandard(AK_SPEAKER_SETUP_STEREO);
     m_uChannels = channelConfig.uNumChannels;
-    io_rFormat.SetAll(rate, channelConfig, 32, m_uChannels * 4, AK_FLOAT, AK_INTERLEAVED);
+    io_rFormat.channelConfig = channelConfig;
 
 #if defined(_WIN32)
     bci_clock_sink::Ring& ring = bci_clock_sink::ring();
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    m_bComOwned = SUCCEEDED(hr);
+    CO_MTA_USAGE_COOKIE cookie = nullptr;
+    HRESULT hr = CoIncrementMTAUsage(&cookie);
+    if (SUCCEEDED(hr))
+        m_mtaCookie = (void*)cookie;
 
     // The enumerator stays alive for the whole session: the device watch is
     // registered on it. The watch starts before the default device is looked
     // up, so a change that lands while this Init runs still re-inits the sink.
     m_deviceChanged.store(false);
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&m_pEnum);
+    if (SUCCEEDED(hr))
+        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&m_pEnum);
     if (SUCCEEDED(hr))
     {
         m_pWatch = bci_clock_sink::device_watch_start(m_pEnum, &m_deviceChanged);
@@ -186,30 +220,40 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     if (FAILED(hr))
     {
         Release();
-        return AK_Fail;   // temporary failure: the engine asks again later
+        return InitFailureResult(hr);
     }
     ring.buffer_frames.store((int64_t)m_uBufferFrames);
     ring.rate.store((int64_t)rate);
 
-    // Prefill silence so the stream starts without an underrun, then start.
+    // Prefill silence so the stream starts without an underrun. The written
+    // count only includes it when both calls succeed; otherwise retry later.
     BYTE* data = nullptr;
-    if (SUCCEEDED(m_pRender->GetBuffer(m_uBufferFrames, &data)))
-        m_pRender->ReleaseBuffer(m_uBufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
-    m_iWritten = m_uBufferFrames;
-    m_bQuit = false;
-    m_hThread = CreateThread(nullptr, 0, &BCIClockSinkSink::EventThread, this, 0, nullptr);
-    hr = m_hThread ? m_pClient->Start() : E_FAIL;
+    hr = m_pRender->GetBuffer(m_uBufferFrames, &data);
+    if (SUCCEEDED(hr))
+        hr = m_pRender->ReleaseBuffer(m_uBufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
     if (FAILED(hr))
     {
         ring.init_hresult.store((int64_t)(uint32_t)hr);
         Release();
         return AK_Fail;
     }
+    m_iWritten = m_uBufferFrames;
+
+    m_bQuit.store(false);
+    m_hThread = CreateThread(nullptr, 0, &BCIClockSinkSink::EventThread, this, 0, nullptr);
+    hr = m_hThread ? m_pClient->Start() : E_FAIL;
+    if (FAILED(hr))
+    {
+        ring.init_hresult.store((int64_t)(uint32_t)hr);
+        Release();
+        return InitFailureResult(hr);
+    }
 
     m_iSession = ring.session.fetch_add(1) + 1;
     ring.active.store(true);
     return AK_Success;
 #else
+    (void)rate;
     return AK_NotCompatible;   // Windows only (WASAPI); other platforms keep the System sink
 #endif
 }
@@ -218,27 +262,38 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
 unsigned long __stdcall BCIClockSinkSink::EventThread(void* in_pThis)
 {
     BCIClockSinkSink* self = (BCIClockSinkSink*)in_pThis;
-    while (!self->m_bQuit)
+    DWORD taskIndex = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    if (!mmcss)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    while (!self->m_bQuit.load())
     {
-        if (WaitForSingleObject((HANDLE)self->m_hEvent, 200) == WAIT_OBJECT_0 && !self->m_bQuit)
+        if (WaitForSingleObject((HANDLE)self->m_hEvent, 200) == WAIT_OBJECT_0 && !self->m_bQuit.load())
             self->m_pContext->SignalAudioThread();
     }
+    if (mmcss)
+        AvRevertMmThreadCharacteristics(mmcss);
     return 0;
 }
 #endif
 
 void BCIClockSinkSink::Release()
 {
-    bci_clock_sink::ring().active.store(false);
+    // Only the session that set `active` clears it: on a device change the
+    // engine may init the new sink before it terms the old one.
+    bci_clock_sink::Ring& ring = bci_clock_sink::ring();
+    if (m_iSession > 0 && ring.session.load() == m_iSession)
+        ring.active.store(false);
 #if defined(_WIN32)
     bci_clock_sink::device_watch_stop(m_pWatch);
     m_pWatch = nullptr;
     if (m_hThread)
     {
-        m_bQuit = true;
+        // The loop wakes on SetEvent and at least every 200 ms, so this returns.
+        m_bQuit.store(true);
         if (m_hEvent)
             SetEvent((HANDLE)m_hEvent);
-        WaitForSingleObject((HANDLE)m_hThread, 1000);
+        WaitForSingleObject((HANDLE)m_hThread, INFINITE);
         CloseHandle((HANDLE)m_hThread);
         m_hThread = nullptr;
     }
@@ -251,7 +306,7 @@ void BCIClockSinkSink::Release()
     if (m_hEvent) { CloseHandle((HANDLE)m_hEvent); m_hEvent = nullptr; }
     // Last COM object out: the watch was registered on it.
     if (m_pEnum) { m_pEnum->Release(); m_pEnum = nullptr; }
-    if (m_bComOwned) { CoUninitialize(); m_bComOwned = false; }
+    if (m_mtaCookie) { CoDecrementMTAUsage((CO_MTA_USAGE_COOKIE)m_mtaCookie); m_mtaCookie = nullptr; }
 #endif
     m_iSession = 0;
 }
@@ -303,13 +358,26 @@ void BCIClockSinkSink::Consume(AkAudioBuffer* in_pInputBuffer, AkRamp in_gain)
     BYTE* data = nullptr;
     if (FAILED(m_pRender->GetBuffer(frames, &data)))
         return;
-    const float* src = (const float*)in_pInputBuffer->GetInterleavedData();
+    // The engine buffer is deinterleaved (one block per channel, pipeline
+    // order); WASAPI wants interleaved frames. Missing channels are silence.
+    const AkChannelConfig cfg = in_pInputBuffer->GetChannelConfig();
     float* dst = (float*)data;
-    const AkUInt32 n = frames * m_uChannels;
     const float g0 = in_gain.fPrev;
     const float dg = (in_gain.fNext - in_gain.fPrev) / (float)frames;
-    for (AkUInt32 i = 0; i < n; i++)
-        dst[i] = src[i] * (g0 + dg * (float)(i / m_uChannels));
+    for (AkUInt32 c = 0; c < m_uChannels; c++)
+    {
+        if (c < cfg.uNumChannels)
+        {
+            const AkSampleType* s = in_pInputBuffer->GetChannel(AkAudioBuffer::StandardToPipelineIndex(cfg, c));
+            for (AkUInt32 f = 0; f < frames; f++)
+                dst[f * m_uChannels + c] = (float)s[f] * (g0 + dg * (float)f);
+        }
+        else
+        {
+            for (AkUInt32 f = 0; f < frames; f++)
+                dst[f * m_uChannels + c] = 0.0f;
+        }
+    }
     m_pRender->ReleaseBuffer(frames, 0);
     m_iWritten += frames;
     m_bDataReady = true;
@@ -352,9 +420,10 @@ void BCIClockSinkSink::Record(bool starved_now)
     r.qpc_now = (int64_t)now.QuadPart;
     r.written_frames = (int64_t)m_iWritten;
     UINT32 padding = 0;
-    if (m_pClient)
-        m_pClient->GetCurrentPadding(&padding);
-    r.padding_frames = (int64_t)padding;
+    if (m_pClient && SUCCEEDED(m_pClient->GetCurrentPadding(&padding)))
+        r.padding_frames = (int64_t)padding;
+    else
+        r.padding_frames = -1;
     UINT64 pos = 0, pos_qpc = 0;
     if (m_pClock && SUCCEEDED(m_pClock->GetPosition(&pos, &pos_qpc)) && m_uClockFreq > 0)
     {

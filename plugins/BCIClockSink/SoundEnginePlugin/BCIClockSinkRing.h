@@ -3,6 +3,19 @@
 // thread, in OnFrameEnd), any number of readers (the game's main thread) via
 // snapshot(). Fixed-size circular buffer; each slot carries a sequence number
 // so a reader can drop a row the writer overwrote while it was being copied.
+//
+// Notes for readers of this ring:
+// - The plain Row copy under the seqlock (push's `s.row = r`, snapshot's
+//   `Row r = s.row`) is a deliberate, benign data race. The fences stop the
+//   copy being reordered across the sequence checks, and on MSVC x64/ARM64 a
+//   torn copy is always caught by the re-check. Formally it is UB in ISO C++.
+// - snapshot() silently skips torn or lapped rows, so the rows it returns are
+//   not guaranteed to be consecutive frames. Align rows by sample_tick /
+//   written_frames; never assume row k+1 is the frame after row k.
+// - ring() is a function-local static, so there is one ring per module. It
+//   only works when the sink is compiled into the same module as its reader
+//   (the BCI_CLOCK_SINK_IN_GAME unity build in the GDExtension), never when
+//   the sink is loaded as a separate dynamic Wwise plug-in.
 #include <atomic>
 #include <cstdint>
 

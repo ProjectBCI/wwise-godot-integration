@@ -86,7 +86,7 @@ private:
     // Set by the device watch (system thread), read on the audio thread.
     std::atomic<bool> m_deviceChanged{ false };
 #if defined(_WIN32)
-    bool m_bComOwned;
+    void* m_mtaCookie;              // CO_MTA_USAGE_COOKIE from CoIncrementMTAUsage
     IMMDeviceEnumerator* m_pEnum;   // kept alive while the watch is registered
     bci_clock_sink::DeviceWatch* m_pWatch;
     IMMDevice* m_pDevice;
@@ -95,7 +95,7 @@ private:
     IAudioClock* m_pClock;
     void* m_hEvent;
     void* m_hThread;
-    volatile bool m_bQuit;
+    std::atomic<bool> m_bQuit{ false };   // set by Release, read by the event thread
     unsigned int m_uBufferFrames;
     unsigned long long m_uClockFreq;   // IAudioClock::GetFrequency (position units per second)
 #endif
