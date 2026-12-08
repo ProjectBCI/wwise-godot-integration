@@ -25,6 +25,7 @@
 		"SphereShape3D",
 		"Texture2D",
 		"Thread",
+		"Time",
 		"Window"
 	]
 }

@@ -144,6 +144,11 @@ public:
 	int get_source_play_position(const unsigned int playing_id, const bool extrapolate);
 	Dictionary get_playing_segment_info(const unsigned int playing_id, const bool extrapolate);
 
+	// ProjectBCI (BROKE-296): audio clock on the BCI Clock Sink (core/bci_audio_clock.h).
+	bool track_music(const unsigned int playing_id);
+	void untrack_music(const unsigned int playing_id);
+	Dictionary get_audio_clock();
+
 	bool set_game_object_output_bus_volume(Node* game_object, Node* listener, float f_control_value);
 	bool set_game_object_aux_send_values(
 			Node* game_object, const Array ak_aux_send_values, const unsigned int num_send_values);

@@ -1,4 +1,5 @@
 #include "wwise_gdextension.h"
+#include "core/bci_audio_clock.h"
 
 #if defined(AK_ANDROID)
 #include "platform/android/jni_support.cpp"
@@ -124,6 +125,9 @@ void Wwise::_bind_methods()
 			D_METHOD("get_source_play_position", "playing_id", "extrapolate"), &Wwise::get_source_play_position);
 	ClassDB::bind_method(
 			D_METHOD("get_playing_segment_info", "playing_id", "extrapolate"), &Wwise::get_playing_segment_info);
+	ClassDB::bind_method(D_METHOD("track_music", "playing_id"), &Wwise::track_music);
+	ClassDB::bind_method(D_METHOD("untrack_music", "playing_id"), &Wwise::untrack_music);
+	ClassDB::bind_method(D_METHOD("get_audio_clock"), &Wwise::get_audio_clock);
 	ClassDB::bind_method(D_METHOD("set_game_object_output_bus_volume", "game_object", "listener", "f_control_value"),
 			&Wwise::set_game_object_output_bus_volume);
 	ClassDB::bind_method(
@@ -961,6 +965,12 @@ Dictionary Wwise::get_playing_segment_info(const unsigned int playing_id, const 
 
 	return segment;
 }
+
+bool Wwise::track_music(const unsigned int playing_id) { return bci_audio_clock::track(playing_id); }
+
+void Wwise::untrack_music(const unsigned int playing_id) { bci_audio_clock::untrack(playing_id); }
+
+Dictionary Wwise::get_audio_clock() { return bci_audio_clock::snapshot(); }
 
 bool Wwise::set_game_object_output_bus_volume(Node* game_object, Node* listener, float f_control_value)
 {
@@ -1832,6 +1842,10 @@ bool Wwise::initialize_wwise_systems()
 		return false;
 	}
 
+	// ProjectBCI (BROKE-296): BeginRender callback for the audio clock. Registered
+	// once here, unregistered in shutdown_wwise_system() before Term.
+	bci_audio_clock::start();
+
 	AkSpatialAudioInitSettings spatialSettings;
 
 	spatialSettings.uMaxSoundPropagationDepth = static_cast<unsigned int>(
@@ -1928,6 +1942,10 @@ bool Wwise::shutdown_wwise_system()
 	{
 		return false;
 	}
+
+	// ProjectBCI (BROKE-296): unregister the audio clock's BeginRender callback
+	// (and drop the tracked ids) before the engine goes away.
+	bci_audio_clock::stop();
 
 	AK::SoundEngine::Term();
 

@@ -52,6 +52,50 @@
 				Returns [code]true[/code] if executing the action succeeded.
 			</description>
 		</method>
+		<method name="get_audio_clock">
+			<return type="Dictionary" />
+			<description>
+				ProjectBCI (BROKE-296). Returns a snapshot of the audio clock: for each audio buffer, the sound device's own report of when that buffer's samples play (from the BCI Clock Sink output plug-in), plus the state of every music playing ID tracked with [method track_music], keyed to the same engine sample ticks. Lock-free; meant to be called every frame from the main thread. Never fails: when the sink is not active it returns [code]source = "none"[/code] with empty arrays.
+				Schema, version 1:
+				[codeblock]
+				{
+				  "version": 1,
+				  "source": "sink" or "none",   # "none": sink not active (Mac, no device, System output)
+				  "sample_rate": int,           # engine rate (48000)
+				  "frame_size": int,            # samples per engine buffer (1024)
+				  "session": int,               # sink session; changes on device change / re-init
+				  "buffer_frames": int,         # sink WASAPI buffer
+				  "pipeline_frames": int,       # written_frames - device_frame of the newest row (in-flight frames)
+				  "sink": {                     # oldest first, at most 512 rows, current session only
+				    "ticks_usec": PackedInt64Array,     # device_frame's QPC stamp as Time.get_ticks_usec()
+				    "device_frame": PackedInt64Array,   # IAudioClock position (frames)
+				    "sample_tick": PackedInt64Array,    # engine GetSampleTick at that row
+				    "written_frames": PackedInt64Array, # frames handed to the device this session
+				    "starved": PackedInt32Array         # 1: the device ran dry before this frame
+				  },
+				  "stream_offset": int,         # written_frames - sample_tick of the newest row (constant per session)
+				  "music": {                    # one entry per tracked playing_id (int key)
+				    playing_id: {
+				      "sample_tick": PackedInt64Array,      # buffer start (engine sample tick)
+				      "segment_pos_ms": PackedInt32Array,   # iCurrentPosition, extrapolate = false
+				      "active_ms": PackedInt32Array,        # iActiveDuration
+				      "segment_instance": PackedInt32Array, # +1 whenever the position goes backwards or
+				                                            # active_ms changes: a new segment instance,
+				                                            # even a same-length replay
+				      "beat_s": PackedFloat32Array,
+				      "bar_s": PackedFloat32Array,
+				      "result": PackedInt32Array            # AKRESULT (1 = AK_Success)
+				    }
+				  }
+				}
+				[/codeblock]
+				[b]Heard time.[/b] With any sink row [code]i[/code], the device plays engine sample [code]S[/code] at [code]ticks_usec[i] + (S + stream_offset - device_frame[i]) * 1e6 / sample_rate[/code] (in [method Time.get_ticks_usec] microseconds). Fit a line over a trailing 2-4 s window of rows rather than trusting one row. The QPC to ticks conversion is sampled back to back on every call.
+				[b]Starved rows.[/b] [code]starved = 1[/code] means the sink's WASAPI padding hit 0 before that frame was written, so the device played inserted silence. [code]device_frame[/code] and [code]ticks_usec[/code] in that row are still a true device reading, but [code]written_frames[/code] versus [code]device_frame[/code] shifts across an underrun. Fit only rows [b]after[/b] the newest starved row.
+				[b]Gaps.[/b] Rows that the audio thread overwrote while they were being read are skipped, and so are rows with no device position, so consecutive entries are not guaranteed to be consecutive buffers. Align rows by [code]sample_tick[/code], never by index.
+				[b]History.[/b] The sink ring holds 512 rows (about 10.9 s at 1024 samples / 48 kHz); each music track holds 512 rows. Read at least once per second: a longer gap can lose the buffer of a segment change. The game reads every frame.
+				[b]Known limits.[/b] If the sink cannot open an output device it is not retried: Wwise falls back to the System (or dummy) sink and [code]source[/code] stays [code]"none"[/code] until the game restarts. Unplugging the only output device also ends in [code]"none"[/code]. A change of default device starts a new [code]session[/code]: rows of the old session are dropped and the line must be fitted again. macOS has no sink yet and always reports [code]"none"[/code].
+			</description>
+		</method>
 		<method name="get_id_from_string">
 			<return type="int" />
 			<param index="0" name="string" type="String" />
@@ -869,6 +913,14 @@
 				Returns [code]true[/code] if suspending the sound engine succeeded.
 			</description>
 		</method>
+		<method name="track_music">
+			<return type="bool" />
+			<param index="0" name="playing_id" type="int" />
+			<description>
+				ProjectBCI (BROKE-296). Starts recording the music segment state of [param playing_id] (from [method post_event_callback] or [method post_event_id_callback]) once per audio buffer, for the [code]music[/code] part of [method get_audio_clock]. Post the event with [constant AkUtils.AK_EnableGetMusicPlayPosition]. Up to 8 playing IDs at once.
+				Returns [code]true[/code] if the ID is tracked (or already was); [code]false[/code] for ID 0 or when 8 IDs are tracked already. Tracking the same ID again after [method untrack_music] starts a new, empty history.
+			</description>
+		</method>
 		<method name="unload_bank">
 			<return type="bool" />
 			<param index="0" name="bank_name" type="String" />
@@ -913,6 +965,13 @@
 			<description>
 				Unregisters the given [param game_object].
 				Calls [code]AK::SoundEngine::UnregisterGameObj[/code].
+			</description>
+		</method>
+		<method name="untrack_music">
+			<return type="void" />
+			<param index="0" name="playing_id" type="int" />
+			<description>
+				ProjectBCI (BROKE-296). Stops recording [param playing_id] for [method get_audio_clock] and frees its slot. Does nothing if the ID is not tracked.
 			</description>
 		</method>
 		<method name="wakeup_from_suspend">

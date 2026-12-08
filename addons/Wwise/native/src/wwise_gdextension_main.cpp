@@ -19,6 +19,14 @@
 #include "core/types/wwise_switch_group.h"
 #include "core/types/wwise_trigger.cpp"
 #include "core/wwise_external_source_info.h"
+// ProjectBCI (BROKE-296): the BCI Clock Sink, statically linked and registered.
+// It must live in this module: bci_audio_clock reads its ring (BCIClockSinkRing.h).
+#define BCI_CLOCK_SINK_IN_GAME 1
+#include "../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkSinkParams.cpp"
+#include "../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkSink.cpp"
+#include "../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkDeviceWatch.cpp"
+#include "../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkSinkFactory.h"
+#include "core/bci_audio_clock.cpp"
 #include "core/wwise_gdextension.cpp"
 #include "core/wwise_io_hook.cpp"
 #include "core/wwise_platform_info.cpp"
