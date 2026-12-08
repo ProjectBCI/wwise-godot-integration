@@ -22,6 +22,10 @@ private:
 	Array state_root;
 	Array switch_root;
 	Array trigger_root;
+	// BCI (BROKE-290): hash of the SoundBank JSON metadata this data was built from
+	// (WwiseProjectInfo::compute_bank_fingerprint). A boot whose banks hash the same
+	// skips the refresh, so the .tres is no longer rewritten on every editor start.
+	String source_fingerprint;
 
 public:
 	void set_acoustic_texture_root(const Array& p_acoustic_texture);
@@ -47,6 +51,9 @@ public:
 
 	void set_trigger_root(const Array& p_trigger);
 	Array get_trigger_root() const;
+
+	void set_source_fingerprint(const String& p_fingerprint);
+	String get_source_fingerprint() const;
 
 	void reset();
 	void sort();

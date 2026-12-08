@@ -28,6 +28,9 @@ void WwiseProjectData::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_trigger_root", "trigger_root"), &WwiseProjectData::set_trigger_root);
 	ClassDB::bind_method(D_METHOD("get_trigger_root"), &WwiseProjectData::get_trigger_root);
 
+	ClassDB::bind_method(D_METHOD("set_source_fingerprint", "fingerprint"), &WwiseProjectData::set_source_fingerprint);
+	ClassDB::bind_method(D_METHOD("get_source_fingerprint"), &WwiseProjectData::get_source_fingerprint);
+
 	ClassDB::bind_method(D_METHOD("sort_custom", "a", "b"), &WwiseProjectData::sort_custom);
 
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "acoustic_texture_root"), "set_acoustic_texture_root",
@@ -38,6 +41,7 @@ void WwiseProjectData::_bind_methods()
 	ADD_PROPERTY(
 			PropertyInfo(Variant::ARRAY, "game_parameter_root"), "set_game_parameter_root", "get_game_parameter_root");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "state_root"), "set_state_root", "get_state_root");
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "source_fingerprint"), "set_source_fingerprint", "get_source_fingerprint");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "switch_root"), "set_switch_root", "get_switch_root");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "trigger_root"), "set_trigger_root", "get_trigger_root");
 }
@@ -80,6 +84,10 @@ void WwiseProjectData::set_trigger_root(const Array& p_trigger) { trigger_root =
 
 Array WwiseProjectData::get_trigger_root() const { return trigger_root; }
 
+void WwiseProjectData::set_source_fingerprint(const String& p_fingerprint) { source_fingerprint = p_fingerprint; }
+
+String WwiseProjectData::get_source_fingerprint() const { return source_fingerprint; }
+
 void WwiseProjectData::reset()
 {
 	acoustic_texture_root.clear();
@@ -90,6 +98,7 @@ void WwiseProjectData::reset()
 	state_root.clear();
 	switch_root.clear();
 	trigger_root.clear();
+	source_fingerprint = String();
 }
 
 void WwiseProjectData::sort()
