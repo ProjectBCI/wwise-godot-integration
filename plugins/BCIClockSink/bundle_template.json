@@ -11,7 +11,7 @@
     "tag": "BCIClockSink",
 
     // Description displayed in the Wwise Launcher for this bundle
-    "description": "WASAPI sink that reports the output stream clock (BROKE-295 spike)",
+    "description": "WASAPI sink that reports the output stream clock (BROKE-296)",
 
     // Vendor name displayed in the Wwise Launcher for this bundle
     "vendor": "ProjectBCI",
