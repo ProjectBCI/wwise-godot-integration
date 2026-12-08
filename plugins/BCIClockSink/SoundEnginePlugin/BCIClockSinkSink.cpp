@@ -1,0 +1,389 @@
+/*******************************************************************************
+The content of this file includes portions of the AUDIOKINETIC Wwise Technology
+released in source code form as part of the SDK installer package.
+
+Commercial License Usage
+
+Licensees holding valid commercial licenses to the AUDIOKINETIC Wwise Technology
+may use this file in accordance with the end user license agreement provided
+with the software or, alternatively, in accordance with the terms contained in a
+written agreement between you and Audiokinetic Inc.
+
+Apache License Usage
+
+Alternatively, this file may be used under the Apache License, Version 2.0 (the
+"Apache License"); you may not use this file except in compliance with the
+Apache License. You may obtain a copy of the Apache License at
+http://www.apache.org/licenses/LICENSE-2.0.
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the Apache License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES
+OR CONDITIONS OF ANY KIND, either express or implied. See the Apache License for
+the specific language governing permissions and limitations under the License.
+
+  Copyright (c) 2025 Audiokinetic Inc.
+*******************************************************************************/
+
+/*******************************************************************************
+Modified by ProjectBCI (BROKE-296): BCI Clock Sink. See BCIClockSinkSink.h.
+
+Plays the engine's output through a WASAPI shared-mode, event-driven stream on
+the default render device (the event thread wakes the Wwise audio thread with
+SignalAudioThread), and at the end of every audio frame pushes the stream clock
+into bci_clock_sink::ring(): IAudioClock::GetPosition (frames + its QPC stamp),
+frames written, current padding, the engine's sample tick. With those, the heard
+time of any engine sample is:
+    device_pos_qpc + (sample's stream frame - device_pos_frames) / rate.
+
+Device handling:
+- A default render-device change (BCIClockSinkDeviceWatch) makes the next
+  IsDataNeeded return AK_Fail; the engine terms the sink and inits it again,
+  which opens the new default device under a new ring session id.
+- No render endpoint at all: Init returns AK_DeviceNotCompatible and the engine
+  falls back to its dummy sink.
+- Non-Windows: Init returns AK_NotCompatible.
+*******************************************************************************/
+
+#include "BCIClockSinkSink.h"
+#include "../BCIClockSinkConfig.h"
+#include "BCIClockSinkRing.h"
+
+#include <AK/AkWwiseSDKVersion.h>
+#if defined(BCI_CLOCK_SINK_IN_GAME)
+#include <AK/SoundEngine/Common/AkSoundEngine.h>
+#endif
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <objbase.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#include <ksmedia.h>
+#endif
+
+#include <cstring>
+
+AK::IAkPlugin* CreateBCIClockSinkSink(AK::IAkPluginMemAlloc* in_pAllocator)
+{
+    return AK_PLUGIN_NEW(in_pAllocator, BCIClockSinkSink());
+}
+
+AK::IAkPluginParam* CreateBCIClockSinkSinkParams(AK::IAkPluginMemAlloc* in_pAllocator)
+{
+    return AK_PLUGIN_NEW(in_pAllocator, BCIClockSinkSinkParams());
+}
+
+AK_IMPLEMENT_PLUGIN_FACTORY(BCIClockSinkSink, AkPluginTypeSink, BCIClockSinkConfig::CompanyID, BCIClockSinkConfig::PluginID)
+
+BCIClockSinkSink::BCIClockSinkSink()
+    : m_pParams(nullptr)
+    , m_pAllocator(nullptr)
+    , m_pContext(nullptr)
+    , m_bStarved(false)
+    , m_bDataReady(false)
+    , m_bStarvedThisFrame(false)
+    , m_uFrameSize(1024)
+    , m_uChannels(2)
+    , m_uRate(48000)
+    , m_iWritten(0)
+    , m_iSession(0)
+#if defined(_WIN32)
+    , m_bComOwned(false)
+    , m_pEnum(nullptr)
+    , m_pWatch(nullptr)
+    , m_pDevice(nullptr)
+    , m_pClient(nullptr)
+    , m_pRender(nullptr)
+    , m_pClock(nullptr)
+    , m_hEvent(nullptr)
+    , m_hThread(nullptr)
+    , m_bQuit(false)
+    , m_uBufferFrames(0)
+    , m_uClockFreq(0)
+#endif
+{
+}
+
+BCIClockSinkSink::~BCIClockSinkSink()
+{
+}
+
+AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSinkPluginContext* in_pCtx, AK::IAkPluginParam* in_pParams, AkAudioFormat& io_rFormat)
+{
+    m_pParams = (BCIClockSinkSinkParams*)in_pParams;
+    m_pAllocator = in_pAllocator;
+    m_pContext = in_pCtx;
+    m_uFrameSize = in_pCtx->GlobalContext()->GetMaxBufferLength();
+    m_uRate = in_pCtx->GlobalContext()->GetSampleRate();
+    const AkUInt32 rate = m_uRate;
+
+    AkChannelConfig channelConfig;
+    channelConfig.SetStandard(AK_SPEAKER_SETUP_STEREO);
+    m_uChannels = channelConfig.uNumChannels;
+    io_rFormat.SetAll(rate, channelConfig, 32, m_uChannels * 4, AK_FLOAT, AK_INTERLEAVED);
+
+#if defined(_WIN32)
+    bci_clock_sink::Ring& ring = bci_clock_sink::ring();
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    m_bComOwned = SUCCEEDED(hr);
+
+    // The enumerator stays alive for the whole session: the device watch is
+    // registered on it. The watch starts before the default device is looked
+    // up, so a change that lands while this Init runs still re-inits the sink.
+    m_deviceChanged.store(false);
+    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&m_pEnum);
+    if (SUCCEEDED(hr))
+    {
+        m_pWatch = bci_clock_sink::device_watch_start(m_pEnum, &m_deviceChanged);
+        hr = m_pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &m_pDevice);
+    }
+    if (hr == E_NOTFOUND)
+    {
+        ring.init_hresult.store((int64_t)(uint32_t)hr);
+        Release();
+        return AK_DeviceNotCompatible;   // no render endpoint: the engine uses the dummy sink
+    }
+    if (SUCCEEDED(hr))
+        hr = m_pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&m_pClient);
+
+    WAVEFORMATEXTENSIBLE fmt = {};
+    fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    fmt.Format.nChannels = (WORD)m_uChannels;
+    fmt.Format.nSamplesPerSec = rate;
+    fmt.Format.wBitsPerSample = 32;
+    fmt.Format.nBlockAlign = (WORD)(m_uChannels * 4);
+    fmt.Format.nAvgBytesPerSec = rate * fmt.Format.nBlockAlign;
+    fmt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    fmt.Samples.wValidBitsPerSample = 32;
+    fmt.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    fmt.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+    // Buffer = max(2, uNumRefillsInVoice) engine frames: room for the engine's
+    // refill queue. This is the latency knob (4 refills x 1024 = 4096 frames).
+    AkUInt32 refills = in_pCtx->GetNumRefillsInVoice();
+    if (refills < 2)
+        refills = 2;
+    const REFERENCE_TIME duration = (REFERENCE_TIME)(10000000.0 * refills * m_uFrameSize / rate);
+    if (SUCCEEDED(hr))
+        hr = m_pClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            duration, 0, (WAVEFORMATEX*)&fmt, nullptr);
+    if (SUCCEEDED(hr))
+        hr = m_pClient->GetBufferSize(&m_uBufferFrames);
+    if (SUCCEEDED(hr))
+        hr = m_pClient->GetService(__uuidof(IAudioRenderClient), (void**)&m_pRender);
+    if (SUCCEEDED(hr))
+        hr = m_pClient->GetService(__uuidof(IAudioClock), (void**)&m_pClock);
+    if (SUCCEEDED(hr))
+        hr = m_pClock->GetFrequency(&m_uClockFreq);
+    if (SUCCEEDED(hr))
+    {
+        m_hEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        hr = m_hEvent ? m_pClient->SetEventHandle((HANDLE)m_hEvent) : E_FAIL;
+    }
+    ring.init_hresult.store((int64_t)(uint32_t)hr);
+    if (FAILED(hr))
+    {
+        Release();
+        return AK_Fail;   // temporary failure: the engine asks again later
+    }
+    ring.buffer_frames.store((int64_t)m_uBufferFrames);
+    ring.rate.store((int64_t)rate);
+
+    // Prefill silence so the stream starts without an underrun, then start.
+    BYTE* data = nullptr;
+    if (SUCCEEDED(m_pRender->GetBuffer(m_uBufferFrames, &data)))
+        m_pRender->ReleaseBuffer(m_uBufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+    m_iWritten = m_uBufferFrames;
+    m_bQuit = false;
+    m_hThread = CreateThread(nullptr, 0, &BCIClockSinkSink::EventThread, this, 0, nullptr);
+    hr = m_hThread ? m_pClient->Start() : E_FAIL;
+    if (FAILED(hr))
+    {
+        ring.init_hresult.store((int64_t)(uint32_t)hr);
+        Release();
+        return AK_Fail;
+    }
+
+    m_iSession = ring.session.fetch_add(1) + 1;
+    ring.active.store(true);
+    return AK_Success;
+#else
+    return AK_NotCompatible;   // Windows only (WASAPI); other platforms keep the System sink
+#endif
+}
+
+#if defined(_WIN32)
+unsigned long __stdcall BCIClockSinkSink::EventThread(void* in_pThis)
+{
+    BCIClockSinkSink* self = (BCIClockSinkSink*)in_pThis;
+    while (!self->m_bQuit)
+    {
+        if (WaitForSingleObject((HANDLE)self->m_hEvent, 200) == WAIT_OBJECT_0 && !self->m_bQuit)
+            self->m_pContext->SignalAudioThread();
+    }
+    return 0;
+}
+#endif
+
+void BCIClockSinkSink::Release()
+{
+    bci_clock_sink::ring().active.store(false);
+#if defined(_WIN32)
+    bci_clock_sink::device_watch_stop(m_pWatch);
+    m_pWatch = nullptr;
+    if (m_hThread)
+    {
+        m_bQuit = true;
+        if (m_hEvent)
+            SetEvent((HANDLE)m_hEvent);
+        WaitForSingleObject((HANDLE)m_hThread, 1000);
+        CloseHandle((HANDLE)m_hThread);
+        m_hThread = nullptr;
+    }
+    if (m_pClient)
+        m_pClient->Stop();
+    if (m_pClock) { m_pClock->Release(); m_pClock = nullptr; }
+    if (m_pRender) { m_pRender->Release(); m_pRender = nullptr; }
+    if (m_pClient) { m_pClient->Release(); m_pClient = nullptr; }
+    if (m_pDevice) { m_pDevice->Release(); m_pDevice = nullptr; }
+    if (m_hEvent) { CloseHandle((HANDLE)m_hEvent); m_hEvent = nullptr; }
+    // Last COM object out: the watch was registered on it.
+    if (m_pEnum) { m_pEnum->Release(); m_pEnum = nullptr; }
+    if (m_bComOwned) { CoUninitialize(); m_bComOwned = false; }
+#endif
+    m_iSession = 0;
+}
+
+AKRESULT BCIClockSinkSink::Term(AK::IAkPluginMemAlloc* in_pAllocator)
+{
+    Release();
+    AK_PLUGIN_DELETE(in_pAllocator, this);
+    return AK_Success;
+}
+
+AKRESULT BCIClockSinkSink::Reset()
+{
+    return AK_Success;
+}
+
+AKRESULT BCIClockSinkSink::GetPluginInfo(AkPluginInfo& out_rPluginInfo)
+{
+    out_rPluginInfo.eType = AkPluginTypeSink;
+    out_rPluginInfo.bIsInPlace = true;
+    out_rPluginInfo.uBuildVersion = AK_WWISESDK_VERSION_COMBINED;
+    return AK_Success;
+}
+
+AKRESULT BCIClockSinkSink::IsDataNeeded(AkUInt32& out_uNumFramesNeeded)
+{
+    out_uNumFramesNeeded = 0;
+    if (m_deviceChanged.load())
+        return AK_Fail;   // default device changed: the engine terms and re-inits this sink
+#if defined(_WIN32)
+    if (!m_pClient)
+        return AK_Fail;
+    UINT32 padding = 0;
+    if (FAILED(m_pClient->GetCurrentPadding(&padding)))
+        return AK_Fail;   // device lost: the engine re-inits the sink
+    if (padding == 0)
+        m_bStarvedThisFrame = true;
+    out_uNumFramesNeeded = (m_uBufferFrames - padding) / m_uFrameSize;
+#endif
+    return AK_Success;
+}
+
+void BCIClockSinkSink::Consume(AkAudioBuffer* in_pInputBuffer, AkRamp in_gain)
+{
+#if defined(_WIN32)
+    if (!m_pRender || in_pInputBuffer->uValidFrames == 0)
+        return;
+    const AkUInt32 frames = in_pInputBuffer->uValidFrames;
+    BYTE* data = nullptr;
+    if (FAILED(m_pRender->GetBuffer(frames, &data)))
+        return;
+    const float* src = (const float*)in_pInputBuffer->GetInterleavedData();
+    float* dst = (float*)data;
+    const AkUInt32 n = frames * m_uChannels;
+    const float g0 = in_gain.fPrev;
+    const float dg = (in_gain.fNext - in_gain.fPrev) / (float)frames;
+    for (AkUInt32 i = 0; i < n; i++)
+        dst[i] = src[i] * (g0 + dg * (float)(i / m_uChannels));
+    m_pRender->ReleaseBuffer(frames, 0);
+    m_iWritten += frames;
+    m_bDataReady = true;
+#else
+    (void)in_pInputBuffer;
+    (void)in_gain;
+#endif
+}
+
+void BCIClockSinkSink::OnFrameEnd()
+{
+#if defined(_WIN32)
+    // Consume is not called for a silent frame: write the silence ourselves.
+    if (!m_bDataReady && m_pRender)
+    {
+        BYTE* data = nullptr;
+        if (SUCCEEDED(m_pRender->GetBuffer(m_uFrameSize, &data)))
+        {
+            m_pRender->ReleaseBuffer(m_uFrameSize, AUDCLNT_BUFFERFLAGS_SILENT);
+            m_iWritten += m_uFrameSize;
+        }
+    }
+    if (m_bStarvedThisFrame)
+        m_bStarved = true;
+    Record(m_bStarvedThisFrame);
+    m_bStarvedThisFrame = false;
+#endif
+    m_bDataReady = false;
+}
+
+void BCIClockSinkSink::Record(bool starved_now)
+{
+#if defined(_WIN32)
+    if (m_iSession <= 0)
+        return;
+    bci_clock_sink::Row r{};
+    r.session = (int64_t)m_iSession;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    r.qpc_now = (int64_t)now.QuadPart;
+    r.written_frames = (int64_t)m_iWritten;
+    UINT32 padding = 0;
+    if (m_pClient)
+        m_pClient->GetCurrentPadding(&padding);
+    r.padding_frames = (int64_t)padding;
+    UINT64 pos = 0, pos_qpc = 0;
+    if (m_pClock && SUCCEEDED(m_pClock->GetPosition(&pos, &pos_qpc)) && m_uClockFreq > 0)
+    {
+        r.device_pos_frames = (int64_t)(pos * (UINT64)m_uRate / m_uClockFreq);
+        r.device_pos_qpc_100ns = (int64_t)pos_qpc;
+    }
+    else
+    {
+        r.device_pos_frames = -1;
+        r.device_pos_qpc_100ns = -1;
+    }
+#if defined(BCI_CLOCK_SINK_IN_GAME)
+    r.sample_tick = (int64_t)AK::SoundEngine::GetSampleTick();
+#else
+    r.sample_tick = -1;
+#endif
+    r.starved = starved_now ? 1 : 0;
+    bci_clock_sink::ring().push(r);
+#else
+    (void)starved_now;
+#endif
+}
+
+bool BCIClockSinkSink::IsStarved()
+{
+    return m_bStarved;
+}
+
+void BCIClockSinkSink::ResetStarved()
+{
+    m_bStarved = false;
+}
