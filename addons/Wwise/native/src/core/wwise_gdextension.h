@@ -147,7 +147,7 @@ public:
 	// ProjectBCI (BROKE-296): audio clock on the BCI Clock Sink (core/bci_audio_clock.h).
 	bool track_music(const unsigned int playing_id);
 	void untrack_music(const unsigned int playing_id);
-	Dictionary get_audio_clock();
+	Dictionary get_audio_clock(const int max_rows = 0);
 
 	bool set_game_object_output_bus_volume(Node* game_object, Node* listener, float f_control_value);
 	bool set_game_object_aux_send_values(

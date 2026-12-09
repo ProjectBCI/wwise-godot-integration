@@ -127,7 +127,7 @@ void Wwise::_bind_methods()
 			D_METHOD("get_playing_segment_info", "playing_id", "extrapolate"), &Wwise::get_playing_segment_info);
 	ClassDB::bind_method(D_METHOD("track_music", "playing_id"), &Wwise::track_music);
 	ClassDB::bind_method(D_METHOD("untrack_music", "playing_id"), &Wwise::untrack_music);
-	ClassDB::bind_method(D_METHOD("get_audio_clock"), &Wwise::get_audio_clock);
+	ClassDB::bind_method(D_METHOD("get_audio_clock", "max_rows"), &Wwise::get_audio_clock, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("set_game_object_output_bus_volume", "game_object", "listener", "f_control_value"),
 			&Wwise::set_game_object_output_bus_volume);
 	ClassDB::bind_method(
@@ -970,7 +970,7 @@ bool Wwise::track_music(const unsigned int playing_id) { return bci_audio_clock:
 
 void Wwise::untrack_music(const unsigned int playing_id) { bci_audio_clock::untrack(playing_id); }
 
-Dictionary Wwise::get_audio_clock() { return bci_audio_clock::snapshot(); }
+Dictionary Wwise::get_audio_clock(const int max_rows) { return bci_audio_clock::snapshot(max_rows); }
 
 bool Wwise::set_game_object_output_bus_volume(Node* game_object, Node* listener, float f_control_value)
 {

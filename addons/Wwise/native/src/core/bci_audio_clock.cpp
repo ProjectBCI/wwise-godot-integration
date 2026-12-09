@@ -19,6 +19,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_int64_array.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include <vector>
 #if defined(_WIN32)
 #include <windows.h>
@@ -30,13 +31,16 @@ namespace detail
 {
 constexpr int MAX_TRACKED = 8;
 constexpr uint32_t SEG_CAP = 512;   // ~11 s of 1024-frame buffers at 48 kHz
+// Consecutive non-success GetPlayingSegmentInfo results (after a first success)
+// that free a track slot: ~1 s at 1024 samples / 48 kHz.
+constexpr int32_t AUTO_UNTRACK_FAILS = 48;
 
 struct SegRow
 {
 	uint64_t key;          // Track::key when written (generation << 32 | playing_id)
 	int64_t sample_tick;   // AK::SoundEngine::GetSampleTick() at BeginRender
 	int32_t pos_ms;        // AkSegmentInfo::iCurrentPosition, extrapolate = false
-	int32_t active_ms;     // AkSegmentInfo::iActiveDuration
+	int32_t active_ms;     // AkSegmentInfo::iActiveDuration (0 = "nothing" segment)
 	float beat_s;
 	float bar_s;
 	int32_t result;        // AKRESULT of GetPlayingSegmentInfo
@@ -107,13 +111,20 @@ struct Track
 	// never reset, so its exact-sequence check stays valid.
 	std::atomic<uint64_t> key{ 0 };
 	SegRing ring;
-	// Audio thread only. Reset when the callback sees a new key. The instance
-	// counter goes +1 when the position goes backwards or the active duration
-	// changes, so a same-length replay is still a new instance.
+	// Audio thread only; reset when the callback sees a new key.
+	// Instance counter: the first non-zero segment ever is instance 0. +1 on a
+	// change between two non-zero segments (position went backwards or the
+	// active duration changed, so a same-length replay counts), and +1 on the
+	// first non-zero row after a "nothing" gap (active_ms == 0) if a non-zero
+	// segment was seen before the gap. "Nothing" rows never move last_*.
 	uint64_t writer_key = 0;
 	int32_t last_pos = 0;
-	int32_t last_active = -1;
+	int32_t last_active = 0;
 	int32_t instance = 0;
+	bool seen_segment = false;   // a non-zero segment was seen for this key
+	bool in_gap = false;         // "nothing" rows since the last non-zero segment
+	bool seen_success = false;   // GetPlayingSegmentInfo succeeded once for this key
+	int32_t fail_run = 0;        // consecutive non-success results since then
 };
 
 Track g_tracks[MAX_TRACKED];
@@ -127,7 +138,7 @@ void AKSOUNDENGINE_CALL on_begin_render(AkGlobalPluginContextPtr, AkGlobalCallba
 	const int64_t tick = (int64_t)AK::SoundEngine::GetSampleTick();
 	for (Track& t : g_tracks)
 	{
-		const uint64_t key = t.key.load(std::memory_order_acquire);
+		uint64_t key = t.key.load(std::memory_order_acquire);
 		const uint32_t id = key_id(key);
 		if (id == 0)
 			continue;
@@ -135,19 +146,44 @@ void AKSOUNDENGINE_CALL on_begin_render(AkGlobalPluginContextPtr, AkGlobalCallba
 		{
 			t.writer_key = key;
 			t.last_pos = 0;
-			t.last_active = -1;
+			t.last_active = 0;
 			t.instance = 0;
+			t.seen_segment = false;
+			t.in_gap = false;
+			t.seen_success = false;
+			t.fail_run = 0;
 		}
 		AkSegmentInfo info{};
 		const AKRESULT res = AK::SoundEngine::GetPlayingSegmentInfo((AkPlayingID)id, info, false);
+		bool release = false;
 		if (res == AK_Success)
 		{
+			t.seen_success = true;
+			t.fail_run = 0;
 			const int32_t pos = (int32_t)info.iCurrentPosition;
 			const int32_t act = (int32_t)info.iActiveDuration;
-			if (t.last_active >= 0 && (pos < t.last_pos || act != t.last_active))
-				t.instance++;
-			t.last_pos = pos;
-			t.last_active = act;
+			if (act == 0)
+			{
+				// "Nothing" segment (playlist pre-entry, after the last segment):
+				// all fields 0. Record it, but leave the instance state alone.
+				if (t.seen_segment)
+					t.in_gap = true;
+			}
+			else
+			{
+				if (t.seen_segment && (t.in_gap || pos < t.last_pos || act != t.last_active))
+					t.instance++;
+				t.seen_segment = true;
+				t.in_gap = false;
+				t.last_pos = pos;
+				t.last_active = act;
+			}
+		}
+		else if (t.seen_success && ++t.fail_run >= AUTO_UNTRACK_FAILS)
+		{
+			// The music stopped answering: free the slot after this row. Never
+			// before a first success (playback start can fail for a few buffers).
+			release = true;
 		}
 		SegRow row;
 		row.key = key;
@@ -159,6 +195,12 @@ void AKSOUNDENGINE_CALL on_begin_render(AkGlobalPluginContextPtr, AkGlobalCallba
 		row.result = (int32_t)res;
 		row.instance = t.instance;
 		t.ring.push(row);
+		if (release)
+		{
+			// From the key read above only: if the main thread already
+			// untracked or re-used the slot, this fails and changes nothing.
+			t.key.compare_exchange_strong(key, 0, std::memory_order_acq_rel);
+		}
 	}
 }
 
@@ -182,6 +224,14 @@ int64_t qpc_usec_to_ticks_offset()
 	return 0;
 #endif
 }
+
+inline bool sink_row_valid(const bci_clock_sink::Row& r, int64_t session)
+{
+	// Rows from an older sink session (before a device change / re-init) are
+	// on another stream clock: never mix them in. Rows without a device
+	// position carry no clock.
+	return r.session == session && r.device_pos_frames >= 0;
+}
 } // namespace detail
 
 void start()
@@ -189,10 +239,14 @@ void start()
 	using namespace detail;
 	if (g_registered.load())
 		return;
-	for (Track& t : g_tracks)
-		t.key.store(0);
-	g_registered.store(AK::SoundEngine::RegisterGlobalCallback(
-							   &on_begin_render, AkGlobalCallbackLocation_BeginRender) == AK_Success);
+	const AKRESULT res = AK::SoundEngine::RegisterGlobalCallback(&on_begin_render, AkGlobalCallbackLocation_BeginRender);
+	if (res != AK_Success)
+	{
+		godot::UtilityFunctions::push_error(
+				"WwiseGodot: audio clock: RegisterGlobalCallback(BeginRender) failed, AKRESULT ", (int64_t)res);
+		return;
+	}
+	g_registered.store(true);
 }
 
 void stop()
@@ -211,6 +265,12 @@ bool track(unsigned int playing_id)
 	using namespace detail;
 	if (playing_id == 0)
 		return false;
+	if (!g_registered.load())
+	{
+		godot::UtilityFunctions::push_error(
+				"WwiseGodot: track_music(", (int64_t)playing_id, "): the sound engine is not initialized.");
+		return false;
+	}
 	for (Track& t : g_tracks)
 		if (key_id(t.key.load(std::memory_order_acquire)) == playing_id)
 			return true;
@@ -226,6 +286,8 @@ bool track(unsigned int playing_id)
 		if (t.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel))
 			return true;
 	}
+	godot::UtilityFunctions::push_error("WwiseGodot: track_music(", (int64_t)playing_id, "): all ", MAX_TRACKED,
+			" music slots are in use; call untrack_music() on one first.");
 	return false;
 }
 
@@ -242,10 +304,18 @@ void untrack(unsigned int playing_id)
 	}
 }
 
-godot::Dictionary snapshot()
+godot::Dictionary snapshot(int max_rows)
 {
 	using namespace detail;
 	using namespace godot;
+
+	// Scratch read buffers, reused across calls: snapshot() is main-thread only
+	// (see bci_audio_clock.h), so plain function-local statics are safe.
+	static std::vector<bci_clock_sink::Row> s_rows(bci_clock_sink::CAP);
+	static std::vector<SegRow> s_seg(SEG_CAP);
+
+	const int sink_want = (max_rows > 0 && max_rows < (int)bci_clock_sink::CAP) ? max_rows : (int)bci_clock_sink::CAP;
+	const int seg_want = (max_rows > 0 && max_rows < (int)SEG_CAP) ? max_rows : (int)SEG_CAP;
 
 	bci_clock_sink::Ring& ring = bci_clock_sink::ring();
 	AkAudioSettings settings{};
@@ -257,39 +327,52 @@ godot::Dictionary snapshot()
 	d["sample_rate"] = (int64_t)settings.uNumSamplesPerSecond;
 	d["frame_size"] = (int64_t)settings.uNumSamplesPerFrame;
 	const bool active = ring.active.load();
-	d["source"] = active ? "sink" : "none";
 	const int64_t session = ring.session.load();
 	d["session"] = session;
 	d["buffer_frames"] = (int64_t)ring.buffer_frames.load();
 
-	// A local buffer (not a function-local static), so a call from any thread is safe.
-	std::vector<bci_clock_sink::Row> rows;
-	int n = 0;
-	if (active)
-	{
-		rows.resize(bci_clock_sink::CAP);
-		n = ring.snapshot(rows.data(), (int)bci_clock_sink::CAP);
-	}
-	const int64_t off = qpc_usec_to_ticks_offset();
+	const int n = active ? ring.snapshot(s_rows.data(), sink_want) : 0;
+	int valid = 0;
+	for (int i = 0; i < n; i++)
+		if (sink_row_valid(s_rows[i], session))
+			valid++;
+
 	PackedInt64Array ticks, dev, st, wr;
 	PackedInt32Array starved;
 	int64_t stream_offset = 0, pipeline = 0;
-	for (int i = 0; i < n; i++)
+	if (valid > 0)
 	{
-		const bci_clock_sink::Row& r = rows[i];
-		// Rows from an older sink session (before a device change / re-init)
-		// are on another stream clock: never mix them in.
-		if (r.session != session || r.device_pos_frames < 0)
-			continue;
-		ticks.push_back(r.device_pos_qpc_100ns / 10 + off);
-		dev.push_back(r.device_pos_frames);
-		st.push_back(r.sample_tick);
-		wr.push_back(r.written_frames);
-		starved.push_back(r.starved);
-		// Rows are oldest first, so the last assignment is the newest row.
-		stream_offset = r.written_frames - r.sample_tick;
-		pipeline = r.written_frames - r.device_pos_frames;
+		const int64_t off = qpc_usec_to_ticks_offset();
+		ticks.resize(valid);
+		dev.resize(valid);
+		st.resize(valid);
+		wr.resize(valid);
+		starved.resize(valid);
+		int64_t* p_ticks = ticks.ptrw();
+		int64_t* p_dev = dev.ptrw();
+		int64_t* p_st = st.ptrw();
+		int64_t* p_wr = wr.ptrw();
+		int32_t* p_starved = starved.ptrw();
+		int k = 0;
+		for (int i = 0; i < n; i++)
+		{
+			const bci_clock_sink::Row& r = s_rows[i];
+			if (!sink_row_valid(r, session))
+				continue;
+			p_ticks[k] = r.device_pos_qpc_100ns / 10 + off;
+			p_dev[k] = r.device_pos_frames;
+			p_st[k] = r.sample_tick;
+			p_wr[k] = r.written_frames;
+			p_starved[k] = r.starved;
+			k++;
+			// Rows are oldest first, so the last assignment is the newest row.
+			stream_offset = r.written_frames - r.sample_tick;
+			pipeline = r.written_frames - r.device_pos_frames;
+		}
 	}
+	// "sink" only with at least one current-session row, so stream_offset and
+	// pipeline_frames are never a placeholder 0 under source "sink".
+	d["source"] = valid > 0 ? "sink" : "none";
 	Dictionary sink;
 	sink["ticks_usec"] = ticks;
 	sink["device_frame"] = dev;
@@ -301,29 +384,51 @@ godot::Dictionary snapshot()
 	d["pipeline_frames"] = pipeline;
 
 	Dictionary music;
-	std::vector<SegRow> seg(SEG_CAP);
 	for (Track& t : g_tracks)
 	{
 		const uint64_t key = t.key.load(std::memory_order_acquire);
 		const uint32_t id = key_id(key);
 		if (id == 0)
 			continue;
-		const int m = t.ring.snapshot(seg.data(), (int)SEG_CAP);
+		const int m = t.ring.snapshot(s_seg.data(), seg_want);
+		int count = 0;
+		for (int i = 0; i < m; i++)
+			if (s_seg[i].key == key)   // else a row of an earlier id in this slot
+				count++;
 		PackedInt64Array mt;
 		PackedInt32Array pos, act, res, inst;
 		PackedFloat32Array beat, bar;
-		for (int i = 0; i < m; i++)
+		if (count > 0)
 		{
-			const SegRow& r = seg[i];
-			if (r.key != key)   // a row of an earlier id in this slot
-				continue;
-			mt.push_back(r.sample_tick);
-			pos.push_back(r.pos_ms);
-			act.push_back(r.active_ms);
-			beat.push_back(r.beat_s);
-			bar.push_back(r.bar_s);
-			res.push_back(r.result);
-			inst.push_back(r.instance);
+			mt.resize(count);
+			pos.resize(count);
+			act.resize(count);
+			inst.resize(count);
+			beat.resize(count);
+			bar.resize(count);
+			res.resize(count);
+			int64_t* p_mt = mt.ptrw();
+			int32_t* p_pos = pos.ptrw();
+			int32_t* p_act = act.ptrw();
+			int32_t* p_inst = inst.ptrw();
+			float* p_beat = beat.ptrw();
+			float* p_bar = bar.ptrw();
+			int32_t* p_res = res.ptrw();
+			int k = 0;
+			for (int i = 0; i < m; i++)
+			{
+				const SegRow& r = s_seg[i];
+				if (r.key != key)
+					continue;
+				p_mt[k] = r.sample_tick;
+				p_pos[k] = r.pos_ms;
+				p_act[k] = r.active_ms;
+				p_inst[k] = r.instance;
+				p_beat[k] = r.beat_s;
+				p_bar[k] = r.bar_s;
+				p_res[k] = r.result;
+				k++;
+			}
 		}
 		Dictionary e;
 		e["sample_tick"] = mt;

@@ -11,9 +11,15 @@ namespace bci_audio_clock
 // Never from inside a Wwise callback.
 void start();
 void stop();
-// False when 8 ids are tracked already or the id is 0. True if already tracked.
+// Main thread only. False (with an error) when the engine is not initialized or
+// 8 ids are tracked already; false for id 0; true if already tracked. A slot
+// also frees itself ~1 s after its music stops answering (see Wwise.xml).
 bool track(unsigned int playing_id);
+// Main thread only.
 void untrack(unsigned int playing_id);
-// The snapshot dictionary (schema v1, documented in doc_classes/Wwise.xml).
-godot::Dictionary snapshot();
+// Main thread only: reuses static scratch buffers across calls. The snapshot
+// dictionary (schema v1, documented in doc_classes/Wwise.xml). max_rows 0 =
+// everything in the rings; N > 0 = at most the newest N sink rows and the
+// newest N rows per tracked id.
+godot::Dictionary snapshot(int max_rows = 0);
 } // namespace bci_audio_clock
