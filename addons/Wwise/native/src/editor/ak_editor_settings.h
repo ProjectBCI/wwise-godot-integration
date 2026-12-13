@@ -172,7 +172,12 @@ enum class PluginID : uint32_t
 	McDSPLimiter = 0x671003,
 	ResonanceAudioRoomEffect = 0xC81106,
 	IgniterLive = 0x5110D2,
-	IgniterLiveSynth = 0x5210D2
+	IgniterLiveSynth = 0x5210D2,
+	// BCI: plugins/BCIClockSink, compiled into this fork's GDExtension libs on
+	// every config (included by wwise_gdextension_main.cpp), so there is no DSP DLL to
+	// ship. Listed as built in so the platform .tres never names it and the
+	// export never looks for BCIClockSink.dll (BROKE-311).
+	BCIClockSink = 788202503
 };
 
 static const std::unordered_set<PluginID> always_skip_plugin_ids = { PluginID::SineGenerator, PluginID::SinkAuxiliary,
@@ -184,7 +189,8 @@ static const std::unordered_set<PluginID> built_in_plugin_ids = { PluginID::Ak3D
 	PluginID::AkDelay, PluginID::AkExpander, PluginID::AkFlanger, PluginID::AkGain, PluginID::AkGuitarDistortion,
 	PluginID::AkHarmonizer, PluginID::AkMatrixReverb, PluginID::AkMeter, PluginID::AkParametricEQ,
 	PluginID::AkPeakLimiter, PluginID::AkPitchShifter, PluginID::AkRecorder, PluginID::AkRoomVerb,
-	PluginID::AkStereoDelay, PluginID::AkSynthOne, PluginID::AkTimeStretch, PluginID::AkTremolo };
+	PluginID::AkStereoDelay, PluginID::AkSynthOne, PluginID::AkTimeStretch, PluginID::AkTremolo,
+	PluginID::BCIClockSink };
 
 static const std::unordered_map<PluginID, const char*> ios_header_mapping = { { PluginID::AkChannelRouter,
 																					  "AkChannelRouterFXFactory" },

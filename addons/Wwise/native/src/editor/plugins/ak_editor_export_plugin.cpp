@@ -41,6 +41,16 @@ void AkEditorExportPlugin::export_plugins_for_platform(const String& p_platform,
 			continue;
 		}
 
+		// BCI: the same filter the platform .tres generation applies
+		// (wwise_project_database.cpp), so a .tres written before a plug-in
+		// joined built_in_plugin_ids can't make the export look for a DLL that
+		// was never built (BROKE-311: BCIClockSink.dll).
+		const auto id = (AkEditorSettings::PluginID)plugin_info->get_plugin_id();
+		if (AkEditorSettings::built_in_plugin_ids.contains(id) || AkEditorSettings::always_skip_plugin_ids.contains(id))
+		{
+			continue;
+		}
+
 		if (p_platform == "windows")
 		{
 			handle_windows_plugin(plugin_info, p_dsp_path);
