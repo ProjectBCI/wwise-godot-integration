@@ -331,13 +331,21 @@ godot::Dictionary snapshot(int max_rows)
 		AK::SoundEngine::GetAudioSettings(settings);
 
 	Dictionary d;
-	d["version"] = 1;
+	d["version"] = 2;   // 2 (BROKE-323): adds the device_* identity keys
 	d["sample_rate"] = (int64_t)settings.uNumSamplesPerSecond;
 	d["frame_size"] = (int64_t)settings.uNumSamplesPerFrame;
 	const bool active = ring.active.load();
 	const int64_t session = ring.session.load();
 	d["session"] = session;
 	d["buffer_frames"] = (int64_t)ring.buffer_frames.load();
+	// The current session's output device; "" when unknown, or when the
+	// record is from another session (a re-init that has not finished).
+	const bci_clock_sink::DeviceInfo dev_info = ring.device();
+	const bool have_dev = session > 0 && dev_info.session == session;
+	d["device_id"] = have_dev ? String::utf8(dev_info.id) : String();
+	d["device_name"] = have_dev ? String::utf8(dev_info.name) : String();
+	d["device_bus"] = have_dev ? String::utf8(dev_info.bus) : String();
+	d["device_form_factor"] = have_dev ? String::utf8(dev_info.form_factor) : String();
 
 	const int n = active ? ring.snapshot(s_rows.data(), sink_want) : 0;
 	int valid = 0;

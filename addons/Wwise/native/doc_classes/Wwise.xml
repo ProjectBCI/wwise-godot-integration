@@ -58,15 +58,24 @@
 			<description>
 				ProjectBCI (BROKE-296). Returns a snapshot of the audio clock: for each audio buffer, the sound device's own report of when that buffer's samples play (from the BCI Clock Sink output plug-in), plus the state of every music playing ID tracked with [method track_music], keyed to the same engine sample ticks. Lock-free; meant to be called every frame. [b]Main thread only[/b] (it reuses internal scratch buffers). Never fails: when the sink is not active, or has no row for its current session yet, it returns [code]source = "none"[/code] with empty sink arrays.
 				[param max_rows]: [code]0[/code] (default) returns everything in the rings; [code]N &gt; 0[/code] returns at most the newest [code]N[/code] sink rows and the newest [code]N[/code] rows per tracked music ID. For a per-frame read, about [code]256[/code] is recommended (about 5.5 s at 1024 samples / 48 kHz, enough for a 2-4 s fit).
-				Schema, version 1:
+				Schema, version 2 (version 1 had no [code]device_*[/code] keys):
 				[codeblock]
 				{
-				  "version": 1,
-				  "source": "sink" or "none",   # "none": sink not active (Mac, no device, System output)
+				  "version": 2,
+				  "source": "sink" or "none",   # "none": sink not active (no device, System output)
 				  "sample_rate": int,           # engine rate (48000)
 				  "frame_size": int,            # samples per engine buffer (1024)
 				  "session": int,               # sink session; changes on device change / re-init
-				  "buffer_frames": int,         # sink WASAPI buffer
+				  "device_id": String,          # the session's output device ("" = unknown). Windows: endpoint id;
+				                                # macOS: device UID
+				  "device_name": String,        # friendly name
+				  "device_bus": String,         # Windows: the parent adapter's enumerator (USB, HDAUDIO, BTHENUM,
+				                                # BTHLEDEVICE, ...). macOS: transport type (Bluetooth, BluetoothLE,
+				                                # BuiltIn, USB, HDMI, DisplayPort, Thunderbolt, PCI, FireWire,
+				                                # AirPlay, AVB, Aggregate, Virtual)
+				  "device_form_factor": String, # Windows: endpoint form factor (Speakers, Headphones, Headset, ...).
+				                                # macOS: built-in output only, Headphones / Speakers at session start
+				  "buffer_frames": int,         # sink buffer (Windows: WASAPI; macOS: FIFO)
 				  "pipeline_frames": int,       # written_frames - device_frame of the newest row (in-flight frames)
 				  "sink": {                     # oldest first, at most 512 rows, current session only
 				    "ticks_usec": PackedInt64Array,     # device_frame's QPC stamp as Time.get_ticks_usec()
