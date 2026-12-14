@@ -19,6 +19,7 @@ PARTS = [
     "samples/SoundEngine/POSIX",
     "samples/SoundEngine/Common",
     "samples/WwiseProjectDatabase",
+    "samples/3rdParty/subprojects/rapidjson",   # SConstruct line 616 (editor: WwiseProjectDatabase)
 ]
 
 
