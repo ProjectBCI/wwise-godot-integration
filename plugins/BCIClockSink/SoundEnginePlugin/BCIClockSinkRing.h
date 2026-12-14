@@ -18,9 +18,44 @@
 //   the sink is loaded as a separate dynamic Wwise plug-in.
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 
 namespace bci_clock_sink
 {
+// BROKE-323: the output device of one sink session, written once by Init (never
+// on the real-time thread) and read by the game's main thread. UTF-8, NUL
+// terminated, truncated to fit; "" = unknown.
+// - id: Windows IMMDevice::GetId; macOS kAudioDevicePropertyDeviceUID.
+// - name: Windows PKEY_Device_FriendlyName; macOS kAudioObjectPropertyName.
+// - bus: Windows the PARENT adapter's enumerator (USB, HDAUDIO, BTHENUM,
+//   BTHLEDEVICE, ...; never the endpoint's own SWD/MMDEVAPI). macOS the
+//   transport type: Bluetooth, BluetoothLE, BuiltIn, USB, HDMI, DisplayPort,
+//   Thunderbolt, PCI, FireWire, AirPlay, AVB, Aggregate, Virtual.
+// - form_factor: Windows PKEY_AudioEndpoint_FormFactor (Speakers, Headphones,
+//   Headset, ...). macOS built-in output only: the data source at Init
+//   (Headphones / Speakers).
+struct DeviceInfo
+{
+	int64_t session = 0;   // the sink session this describes; 0 = none yet
+	char id[256] = {};
+	char name[256] = {};
+	char bus[64] = {};
+	char form_factor[64] = {};
+};
+
+// Copies src (may be null) into a fixed char array, truncated, NUL terminated.
+// Truncation may cut a UTF-8 sequence; the reader decodes leniently.
+template <size_t N>
+inline void copy_str(char (&dst)[N], const char* src)
+{
+	dst[0] = 0;
+	if (!src)
+		return;
+	std::strncpy(dst, src, N - 1);
+	dst[N - 1] = 0;
+}
+
 // Windows = WASAPI sink, macOS = Core Audio AUHAL sink (BROKE-301). macOS
 // stamps include the output latency (device + safety offset + stream + AU);
 // the Windows IAudioClock position does not.
@@ -56,6 +91,20 @@ struct Ring
 	std::atomic<int64_t> buffer_frames{ 0 };
 	std::atomic<int64_t> init_hresult{ 0 };
 	std::atomic<bool> active{ false };   // a sink session is running
+
+	// BROKE-323. A mutex, not a seqlock: Init writes it once per session and
+	// the main thread reads it once per snapshot; neither is real-time.
+	void set_device(const DeviceInfo& info)
+	{
+		std::lock_guard<std::mutex> lock(device_mutex_);
+		device_ = info;
+	}
+
+	DeviceInfo device() const
+	{
+		std::lock_guard<std::mutex> lock(device_mutex_);
+		return device_;
+	}
 
 	void push(const Row& r)
 	{
@@ -98,6 +147,10 @@ struct Ring
 		}
 		return got;
 	}
+
+private:
+	mutable std::mutex device_mutex_;
+	DeviceInfo device_{};
 };
 
 inline Ring& ring()

@@ -72,6 +72,8 @@ process MTA alive with CoIncrementMTAUsage instead.
 #include <objbase.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
+#include <devicetopology.h>
+#include <propsys.h>
 #include <mmreg.h>
 #include <ksmedia.h>
 #include <avrt.h>
@@ -109,6 +111,123 @@ AKRESULT InitFailureResult(HRESULT hr)
         || hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED)   // seen while an endpoint is torn down (device change)
         return AK_Fail;
     return AK_NotCompatible;
+}
+
+// BROKE-323: device identity. Local copies of the two property keys (the SDK
+// headers only declare them unless INITGUID is defined, which would clash in
+// the unity build).
+const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+const PROPERTYKEY kFormFactor = { { 0x1da5d803, 0xd492, 0x4edd, { 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e } }, 0 };
+
+template <size_t N>
+void wide_to_utf8(char (&dst)[N], const wchar_t* src)
+{
+    dst[0] = 0;
+    if (!src)
+        return;
+    // Truncates to fit; WideCharToMultiByte fails rather than cut a sequence,
+    // so retry shorter until it fits.
+    for (int len = (int)wcslen(src); len > 0; len = len * 3 / 4)
+    {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, src, len, dst, (int)N - 1, nullptr, nullptr);
+        if (n > 0)
+        {
+            dst[n] = 0;
+            return;
+        }
+    }
+}
+
+const char* FormFactorName(UINT v)
+{
+    switch (v)   // EndpointFormFactor
+    {
+    case 0: return "RemoteNetworkDevice";
+    case 1: return "Speakers";
+    case 2: return "LineLevel";
+    case 3: return "Headphones";
+    case 4: return "Microphone";
+    case 5: return "Headset";
+    case 6: return "Handset";
+    case 7: return "UnknownDigitalPassthrough";
+    case 8: return "SPDIF";
+    case 9: return "DigitalAudioDisplayDevice";
+    default: return "";
+    }
+}
+
+// The enumerator of the adapter the endpoint is wired to, upper-cased: the
+// first part of its device interface path, e.g.
+// "{2}.\\?\hdaudio#func_01&ven_10ec...#{...}\elineouttopo" -> "HDAUDIO",
+// "\\?\bthenum#{0000110b-...}..." -> "BTHENUM", "\\?\usb#vid_..." -> "USB".
+// "" when the path has no "\\?\" part.
+template <size_t N>
+void AdapterEnumerator(char (&dst)[N], const wchar_t* adapterId)
+{
+    dst[0] = 0;
+    if (!adapterId)
+        return;
+    const wchar_t* p = wcsstr(adapterId, L"\\\\?\\");
+    if (!p)
+        return;
+    p += 4;
+    size_t n = 0;
+    while (p[n] && p[n] != L'#' && p[n] != L'\\' && n < N - 1)
+    {
+        const wchar_t c = p[n];
+        dst[n] = (c < 128) ? (char)towupper(c) : '?';
+        n++;
+    }
+    dst[n] = 0;
+}
+
+// Identity of `dev`; every field "" when it cannot be read. Never fails Init.
+bci_clock_sink::DeviceInfo ReadDeviceInfo(IMMDevice* dev)
+{
+    bci_clock_sink::DeviceInfo info;
+    if (!dev)
+        return info;
+    LPWSTR id = nullptr;
+    if (SUCCEEDED(dev->GetId(&id)))
+        wide_to_utf8(info.id, id);
+    CoTaskMemFree(id);
+
+    IPropertyStore* props = nullptr;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)))
+    {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(props->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR)
+            wide_to_utf8(info.name, v.pwszVal);
+        PropVariantClear(&v);
+        if (SUCCEEDED(props->GetValue(kFormFactor, &v)) && v.vt == VT_UI4)
+            bci_clock_sink::copy_str(info.form_factor, FormFactorName(v.ulVal));
+        PropVariantClear(&v);
+        props->Release();
+    }
+
+    // Endpoint -> its connector -> the adapter's connector -> the adapter's
+    // topology, whose device id is the adapter's interface path.
+    IDeviceTopology* topo = nullptr;
+    IConnector* conn = nullptr;
+    IConnector* other = nullptr;
+    IPart* part = nullptr;
+    IDeviceTopology* adapter = nullptr;
+    LPWSTR adapterId = nullptr;
+    if (SUCCEEDED(dev->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr, (void**)&topo))
+        && SUCCEEDED(topo->GetConnector(0, &conn))
+        && SUCCEEDED(conn->GetConnectedTo(&other))
+        && SUCCEEDED(other->QueryInterface(__uuidof(IPart), (void**)&part))
+        && SUCCEEDED(part->GetTopologyObject(&adapter))
+        && SUCCEEDED(adapter->GetDeviceId(&adapterId)))
+        AdapterEnumerator(info.bus, adapterId);
+    CoTaskMemFree(adapterId);
+    if (adapter) adapter->Release();
+    if (part) part->Release();
+    if (other) other->Release();
+    if (conn) conn->Release();
+    if (topo) topo->Release();
+    return info;
 }
 } // namespace
 #endif
@@ -168,6 +287,82 @@ AKRESULT InitFailureResult(OSStatus st)
         || st == kAudioHardwareBadObjectError)
         return AK_Fail;
     return AK_NotCompatible;
+}
+
+// BROKE-323: device identity. A CFString property of `dev` as UTF-8 ("" when
+// unreadable); the HAL returns a +1 reference.
+template <size_t N>
+void CFStringProperty(char (&dst)[N], AudioObjectID dev, AudioObjectPropertySelector sel)
+{
+    dst[0] = 0;
+    AudioObjectPropertyAddress a = { sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    CFStringRef s = nullptr;
+    UInt32 sz = sizeof(s);
+    if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &sz, &s) != noErr || !s)
+        return;
+    if (!CFStringGetCString(s, dst, (CFIndex)N, kCFStringEncodingUTF8))
+    {
+        // Too long for dst: keep as many whole characters as fit.
+        CFIndex used = 0;
+        const CFIndex got = CFStringGetBytes(s, CFRangeMake(0, CFStringGetLength(s)), kCFStringEncodingUTF8, 0, false,
+            (UInt8*)dst, (CFIndex)N - 1, &used);
+        dst[got > 0 ? used : 0] = 0;
+    }
+    CFRelease(s);
+}
+
+// kAudioDevicePropertyTransportType -> the names Audio matches on ("" unknown).
+const char* TransportName(UInt32 t)
+{
+    switch (t)
+    {
+    case kAudioDeviceTransportTypeBluetooth: return "Bluetooth";
+    case kAudioDeviceTransportTypeBluetoothLE: return "BluetoothLE";
+    case kAudioDeviceTransportTypeBuiltIn: return "BuiltIn";
+    case kAudioDeviceTransportTypeUSB: return "USB";
+    case kAudioDeviceTransportTypeHDMI: return "HDMI";
+    case kAudioDeviceTransportTypeDisplayPort: return "DisplayPort";
+    case kAudioDeviceTransportTypeThunderbolt: return "Thunderbolt";
+    case kAudioDeviceTransportTypePCI: return "PCI";
+    case kAudioDeviceTransportTypeFireWire: return "FireWire";
+    case kAudioDeviceTransportTypeAirPlay: return "AirPlay";
+    case kAudioDeviceTransportTypeAVB: return "AVB";
+    case kAudioDeviceTransportTypeAggregate: return "Aggregate";
+    case kAudioDeviceTransportTypeAutoAggregate: return "Aggregate";
+    case kAudioDeviceTransportTypeVirtual: return "Virtual";
+    default: return "";
+    }
+}
+
+// Identity of `dev`; every field "" when it cannot be read. Never fails Init.
+bci_clock_sink::DeviceInfo ReadDeviceInfo(AudioDeviceID dev)
+{
+    bci_clock_sink::DeviceInfo info;
+    CFStringProperty(info.id, dev, kAudioDevicePropertyDeviceUID);
+    CFStringProperty(info.name, dev, kAudioObjectPropertyName);
+    UInt32 transport = 0;
+    UInt32 sz = sizeof(transport);
+    AudioObjectPropertyAddress ta = { kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (AudioObjectGetPropertyData(dev, &ta, 0, nullptr, &sz, &transport) != noErr)
+        transport = 0;
+    bci_clock_sink::copy_str(info.bus, TransportName(transport));
+    // Built-in output only: the jack's data source at Init. Plugging
+    // headphones in later changes the data source, not the device, so this is
+    // not refreshed until the next session.
+    if (transport == kAudioDeviceTransportTypeBuiltIn)
+    {
+        UInt32 source = 0;
+        sz = sizeof(source);
+        AudioObjectPropertyAddress da = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain };
+        if (AudioObjectGetPropertyData(dev, &da, 0, nullptr, &sz, &source) == noErr)
+        {
+            if (source == 'hdpn')
+                bci_clock_sink::copy_str(info.form_factor, "Headphones");
+            else if (source == 'ispk')
+                bci_clock_sink::copy_str(info.form_factor, "Speakers");
+        }
+    }
+    return info;
 }
 } // namespace
 
@@ -384,7 +579,12 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
         return InitFailureResult(hr);
     }
 
+    // Identity before any row of the session exists (rows come from
+    // OnFrameEnd), so a reader never sees this session's rows without it.
+    bci_clock_sink::DeviceInfo info = ReadDeviceInfo(m_pDevice);
     m_iSession = ring.session.fetch_add(1) + 1;
+    info.session = m_iSession;
+    ring.set_device(info);
     ring.active.store(true);
     return AK_Success;
 #elif defined(BCI_CLOCK_SINK_MACOS)
@@ -488,7 +688,11 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     }
     ring.buffer_frames.store((int64_t)m_uBufferFrames);
     ring.rate.store((int64_t)rate);
+    // Identity before any row of the session exists (as on Windows).
+    bci_clock_sink::DeviceInfo info = ReadDeviceInfo(dev);
     m_iSession = ring.session.fetch_add(1) + 1;
+    info.session = m_iSession;
+    ring.set_device(info);
     ring.active.store(true);
     return AK_Success;
 #else
