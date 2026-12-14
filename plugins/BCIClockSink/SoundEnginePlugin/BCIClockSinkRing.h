@@ -21,16 +21,21 @@
 
 namespace bci_clock_sink
 {
+// Windows = WASAPI sink, macOS = Core Audio AUHAL sink (BROKE-301). macOS
+// stamps include the output latency (device + safety offset + stream + AU);
+// the Windows IAudioClock position does not.
 struct Row
 {
 	int64_t session;            // sink Init count when this row was written
-	int64_t qpc_now;            // QueryPerformanceCounter at OnFrameEnd
-	int64_t written_frames;     // frames handed to the device this session
-	int64_t padding_frames;     // IAudioClient::GetCurrentPadding
-	int64_t device_pos_frames;  // IAudioClock::GetPosition in frames (-1 if failed)
-	int64_t device_pos_qpc_100ns; // its QPC stamp, 100 ns units
+	int64_t qpc_now;            // at OnFrameEnd. Windows: raw QPC ticks. macOS: host (mach) usec x 10. Unread.
+	int64_t written_frames;     // frames handed to the device this session (macOS: to the FIFO, incl. prefill/silence)
+	int64_t padding_frames;     // Windows: IAudioClient::GetCurrentPadding. macOS: FIFO fill
+	int64_t device_pos_frames;  // Windows: IAudioClock::GetPosition in frames. macOS: real FIFO frames pulled
+	                            // before the latest render buffer. -1 = no position
+	int64_t device_pos_qpc_100ns; // its stamp, 100 ns units. Windows: the position's QPC stamp. macOS: that
+	                            // buffer's mHostTime + output latency, host usec x 10. -1 = none
 	int64_t sample_tick;        // AK::SoundEngine::GetSampleTick() at OnFrameEnd
-	int32_t starved;            // padding hit 0 since the last frame
+	int32_t starved;            // Windows: padding hit 0 since the last frame. macOS: FIFO empty or a render ran short
 	int32_t pad_;
 };
 
