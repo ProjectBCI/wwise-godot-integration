@@ -1,0 +1,70 @@
+# ProjectBCI (BROKE-301): macOS build of the Wwise-Godot fork.
+# The Wwise SDK is licensed: it comes from the PRIVATE ProjectBCI/wwise-sdk-ci
+# release with a read-only token, is extracted under $RUNNER_TEMP (outside every
+# uploaded path), and is never cached, printed or uploaded.
+name: BCI Wwise macOS build
+on:
+  push:
+    branches: [ci/wwise-macos]
+  workflow_dispatch:
+
+env:
+  SDK_TAG: sdk-2025.1.4.9062
+  SDK_ASSET: wwise-sdk-2025.1.4.9062-mac.tar.gz
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: SCons
+        run: python -m pip install scons==4.8.1
+
+      - name: Sink core unit test
+        if: hashFiles('plugins/BCIClockSink/tests/test_clock_sink_core.cpp') != ''
+        run: |
+          clang++ -std=c++17 -O1 -Wall -Wextra -Werror plugins/BCIClockSink/tests/test_clock_sink_core.cpp -o "$RUNNER_TEMP/sink_test"
+          "$RUNNER_TEMP/sink_test"
+
+      - name: Wwise SDK (private release)
+        env:
+          GH_TOKEN: ${{ secrets.WWISE_SDK_CI_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wwise"
+          gh release download "$SDK_TAG" -R ProjectBCI/wwise-sdk-ci -p "$SDK_ASSET" -D "$RUNNER_TEMP/wwise"
+          tar -xzf "$RUNNER_TEMP/wwise/$SDK_ASSET" -C "$RUNNER_TEMP/wwise"
+          rm "$RUNNER_TEMP/wwise/$SDK_ASSET"
+          test -d "$RUNNER_TEMP/wwise/SDK/Mac_Xcode1500/Profile/lib"
+
+      - name: Build editor
+        working-directory: addons/Wwise/native
+        run: scons platform=macos target=editor wwise_config=profile use_static_cpp=yes wwise_sdk="$RUNNER_TEMP/wwise/SDK" build_profile=build_profile_editor.json precision=single
+
+      - name: Build template_debug
+        working-directory: addons/Wwise/native
+        run: scons platform=macos target=template_debug wwise_config=profile use_static_cpp=yes wwise_sdk="$RUNNER_TEMP/wwise/SDK" build_profile=build_profile_runtime.json precision=single
+
+      - name: Build template_release
+        working-directory: addons/Wwise/native
+        run: scons platform=macos target=template_release wwise_config=release use_static_cpp=yes wwise_sdk="$RUNNER_TEMP/wwise/SDK" build_profile=build_profile_runtime.json precision=single
+
+      - name: Architectures
+        run: |
+          for f in $(find addons/Wwise/native/lib/macos -type f -name 'libwwise.macos.*' ! -name '*.plist'); do lipo -info "$f"; done
+
+      - name: Drop the SDK before upload
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/wwise"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wwise-macos-libs
+          path: addons/Wwise/native/lib/macos
+          retention-days: 60
