@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 static int g_fail = 0;
@@ -73,6 +72,51 @@ static void test_fifo_gain_and_missing_channel()
 	CHECK(out[1] == 0 && out[7] == 0);
 }
 
+static void test_fifo_push_silence()
+{
+	float storage[4 * 2];
+	for (float& v : storage)
+		v = 7.0f;   // garbage the silence must overwrite
+	bci_clock_sink::Fifo f(storage, 4, 2);
+	CHECK(f.push_silence(3) == 3);
+	CHECK(f.push_silence(3) == 1);   // only the free space
+	CHECK(f.size() == 4);
+	CHECK(f.space() == 0);
+	float out[8];
+	for (float& v : out)
+		v = 9.0f;
+	CHECK(f.pop(out, 4) == 4);
+	bool all_zero = true;
+	for (float v : out)
+		all_zero = all_zero && v == 0.0f;
+	CHECK(all_zero);
+	CHECK(f.pop(out, 4) == 0);
+}
+
+static void test_fifo_more_sources_than_channels()
+{
+	// 4 stereo frames plus one guard float right after the FIFO's storage.
+	float storage[4 * 2 + 1];
+	storage[4 * 2] = 42.0f;
+	bci_clock_sink::Fifo f(storage, 4, 2);
+	float a[4] = { 1, 2, 3, 4 };
+	float b[4] = { -1, -2, -3, -4 };
+	float c[4] = { 99, 99, 99, 99 };
+	const float* ch[3] = { a, b, c };
+	// 3 source channels into a 2-channel FIFO: the third is ignored, and a
+	// full FIFO's last frame does not spill a third sample past the storage.
+	CHECK(f.push_deinterleaved(ch, 3, 4, 1.0f, 0.0f) == 4);
+	CHECK(storage[4 * 2] == 42.0f);
+	float out[4 * 2 + 1];
+	out[4 * 2] = 42.0f;
+	CHECK(f.pop(out, 4) == 4);
+	CHECK(out[4 * 2] == 42.0f);
+	bool ok = true;
+	for (int i = 0; i < 4; i++)
+		ok = ok && out[i * 2] == a[i] && out[i * 2 + 1] == b[i];
+	CHECK(ok);
+}
+
 static void test_pos_stamp()
 {
 	bci_clock_sink::PosStamp s;
@@ -90,6 +134,8 @@ int main()
 	test_frames_to_usec();
 	test_fifo();
 	test_fifo_gain_and_missing_channel();
+	test_fifo_push_silence();
+	test_fifo_more_sources_than_channels();
 	test_pos_stamp();
 	if (g_fail)
 	{

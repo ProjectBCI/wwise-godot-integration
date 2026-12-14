@@ -15,17 +15,25 @@ public:
 	Fifo(float* in_storage, uint32_t in_capacity_frames, uint32_t in_channels)
 		: m_data(in_storage), m_cap(in_capacity_frames), m_ch(in_channels) {}
 
+	// Safe from any thread: m_read is loaded first, so the later m_write can
+	// only be ahead of it; a stale m_read can overstate the fill, so clamp.
 	uint32_t size() const
 	{
-		return (uint32_t)(m_write.load(std::memory_order_acquire) - m_read.load(std::memory_order_acquire));
+		const uint64_t r = m_read.load(std::memory_order_acquire);
+		const uint64_t w = m_write.load(std::memory_order_acquire);
+		const uint64_t n = w - r;
+		return n > m_cap ? m_cap : (uint32_t)n;
 	}
 
 	uint32_t space() const { return m_cap - size(); }
 
 	// Producer. channels[c] is the c-th source channel (deinterleaved), for
-	// c < num_src; FIFO channels past num_src are written as silence. Gain
-	// ramps linearly: frame f gets g0 + dg * f. Returns the frames written
-	// (at most space()).
+	// c < num_src; FIFO channels past num_src are written as silence, and
+	// source channels past the FIFO's channel count are dropped (the sink sets
+	// its own channel config, so Wwise downmixes before Consume). Gain ramps
+	// linearly: frame f gets g0 + dg * f. Returns the frames written (at most
+	// space()); a truncated push drops the newest frames, so callers count
+	// only the returned frames.
 	uint32_t push_deinterleaved(const float* const* channels, uint32_t num_src, uint32_t frames, float g0, float dg)
 	{
 		const uint64_t w = m_write.load(std::memory_order_relaxed);

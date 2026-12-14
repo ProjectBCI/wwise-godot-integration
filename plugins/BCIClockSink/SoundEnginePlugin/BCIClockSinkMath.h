@@ -30,9 +30,21 @@ inline int64_t frames_to_usec(int64_t frames, double rate)
 }
 
 #if defined(__APPLE__)
+// The first call initializes a function-local static (a guarded init plus a
+// mach_timebase_info call), which is NOT real-time safe: the sink must call
+// host_now_usec() once from Init(), before it starts the render thread.
 inline int64_t host_ticks_to_usec(uint64_t ticks)
 {
-	static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+	static const mach_timebase_info_data_t tb = [] {
+		mach_timebase_info_data_t t{};
+		mach_timebase_info(&t);
+		if (t.denom == 0)
+		{
+			t.numer = 1;
+			t.denom = 1;
+		}
+		return t;
+	}();
 	return mach_to_usec(ticks, tb.numer, tb.denom);
 }
 
@@ -44,24 +56,29 @@ inline int64_t host_now_usec()
 
 // One writer (the Core Audio render thread), one reader (the Wwise audio
 // thread): a frames/host-time pair published with a sequence number, so the
-// reader never mixes halves of two publishes. Same benign-race pattern as
-// BCIClockSinkRing.h (the plain copy is fenced and re-checked).
+// reader never mixes halves of two publishes. Same seqlock pattern as
+// BCIClockSinkRing.h (the copy is fenced and re-checked); the payload fields
+// are relaxed atomics so the race is fully defined (clang/TSan clean) while
+// still compiling to plain loads/stores.
 struct PosStamp
 {
 	std::atomic<uint64_t> seq{ 0 };   // odd while being written, 0 = never
-	int64_t frames = 0;
-	int64_t host_usec = 0;
+	std::atomic<int64_t> frames{ 0 };
+	std::atomic<int64_t> host_usec{ 0 };
 
 	void publish(int64_t in_frames, int64_t in_host_usec)
 	{
 		const uint64_t s = seq.load(std::memory_order_relaxed);
 		seq.store(s + 1, std::memory_order_release);
 		std::atomic_thread_fence(std::memory_order_release);
-		frames = in_frames;
-		host_usec = in_host_usec;
+		frames.store(in_frames, std::memory_order_relaxed);
+		host_usec.store(in_host_usec, std::memory_order_relaxed);
 		seq.store(s + 2, std::memory_order_release);
 	}
 
+	// Returns false if nothing was ever published OR the reader lost the race
+	// with the writer on every try; either way the caller keeps its previous
+	// value.
 	bool read(int64_t& out_frames, int64_t& out_host_usec) const
 	{
 		for (int tries = 0; tries < 4; tries++)
@@ -71,8 +88,8 @@ struct PosStamp
 				return false;
 			if (a & 1)
 				continue;
-			const int64_t f = frames;
-			const int64_t h = host_usec;
+			const int64_t f = frames.load(std::memory_order_relaxed);
+			const int64_t h = host_usec.load(std::memory_order_relaxed);
 			std::atomic_thread_fence(std::memory_order_acquire);
 			if (seq.load(std::memory_order_relaxed) == a)
 			{
