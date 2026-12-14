@@ -78,6 +78,7 @@ process MTA alive with CoIncrementMTAUsage instead.
 #endif
 
 #if defined(BCI_CLOCK_SINK_MACOS)
+#include <cmath>
 #include <vector>
 #endif
 
@@ -358,7 +359,7 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     if (!m_pFifoStorage || !m_pFifo)
     {
         Release();
-        return AK_InsufficientMemory;
+        return AK_NotCompatible;   // the engine falls back to the System sink
     }
     m_pulled.store(0);
     m_underrun.store(false);
@@ -389,6 +390,15 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
         st = AudioUnitSetProperty(m_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
     if (st == noErr)
         st = AudioUnitInitialize(m_unit);
+    if (st == noErr)
+    {
+        // The output unit's own latency (sample-rate conversion when the engine rate differs from the device's).
+        Float64 auLatency = 0;
+        UInt32 auLatencySize = sizeof(auLatency);
+        if (AudioUnitGetProperty(m_unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &auLatency, &auLatencySize) == noErr
+            && auLatency >= 0)
+            m_latencyUsec += (int64_t)std::llround(auLatency * 1e6);
+    }
 
     // Prefill silence so the stream starts without an underrun; it counts as written.
     m_iWritten = m_pFifo->push_silence(m_uBufferFrames);
