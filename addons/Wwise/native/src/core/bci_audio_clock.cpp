@@ -9,6 +9,7 @@
 // snapshot() reads both and converts QPC to Time.get_ticks_usec().
 #include "bci_audio_clock.h"
 #include "../../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkRing.h"
+#include "../../../../../plugins/BCIClockSink/SoundEnginePlugin/BCIClockSinkMath.h"
 
 #include <AK/SoundEngine/Common/AkCallback.h>
 #include <AK/SoundEngine/Common/AkSoundEngine.h>
@@ -207,7 +208,8 @@ void AKSOUNDENGINE_CALL on_begin_render(AkGlobalPluginContextPtr, AkGlobalCallba
 // Offset to add to a QPC-timeline microsecond value to get Time.get_ticks_usec().
 // IAudioClock's QPC position is in 100 ns units of the QPC timeline, so its
 // microseconds are value / 10. Sampled back to back on every snapshot, so
-// nothing is assumed about where Godot's ticks start.
+// nothing is assumed about where Godot's ticks start. On macOS the host clock
+// is mach time instead of QPC (bci_clock_sink::host_now_usec(), BCIClockSinkMath.h).
 int64_t qpc_usec_to_ticks_offset()
 {
 #if defined(_WIN32)
@@ -220,6 +222,12 @@ int64_t qpc_usec_to_ticks_offset()
 	// Split to stay exact in integers: (qpc % freq) * 1e6 fits easily in int64.
 	const int64_t qpc_usec_now = (qpc / freq) * 1000000 + (qpc % freq) * 1000000 / freq;
 	return ticks - qpc_usec_now;
+#elif defined(__APPLE__)
+	// The macOS sink stamps rows in mach-time microseconds x 10 (the "_100ns"
+	// fields keep their Windows unit), so the reader adds the same kind of
+	// offset: Godot's ticks minus mach microseconds, sampled back to back.
+	const int64_t ticks = (int64_t)godot::Time::get_singleton()->get_ticks_usec();
+	return ticks - bci_clock_sink::host_now_usec();
 #else
 	return 0;
 #endif
