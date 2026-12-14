@@ -117,10 +117,11 @@ AKRESULT InitFailureResult(HRESULT hr)
 namespace
 {
 // Default output-device changes, counted for the whole process. The HAL
-// listener is registered once and never removed, so it never points at a
-// sink that Term has freed; each sink compares the generation it saw in Init.
+// listener is process-wide (null client data), not per sink, so it never
+// points at a sink that Term has freed; each sink compares the generation it
+// saw in Init. It is removed only when this library unloads (see below).
 static std::atomic<uint64_t> g_defaultOutputGen{ 0 };
-static std::once_flag g_defaultOutputListenerOnce;
+static std::mutex g_defaultOutputListenerMutex;
 static std::atomic<bool> g_defaultOutputListening{ false };   // registration succeeded
 
 OSStatus DefaultOutputChanged(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void*)
@@ -129,22 +130,42 @@ OSStatus DefaultOutputChanged(AudioObjectID, UInt32, const AudioObjectPropertyAd
     return noErr;
 }
 
+// Registers the listener on the first Init; a failed registration is retried
+// on every later Init until it succeeds.
 void EnsureDefaultOutputListener()
 {
-    std::call_once(g_defaultOutputListenerOnce, [] {
-        AudioObjectPropertyAddress defAddr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        g_defaultOutputListening.store(
-            AudioObjectAddPropertyListener(kAudioObjectSystemObject, &defAddr, &DefaultOutputChanged, nullptr) == noErr);
-    });
+    std::lock_guard<std::mutex> lock(g_defaultOutputListenerMutex);
+    if (g_defaultOutputListening.load())
+        return;
+    AudioObjectPropertyAddress defAddr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &defAddr, &DefaultOutputChanged, nullptr) != noErr)
+        return;
+    g_defaultOutputListening.store(true);
+    // Removes the listener when static objects are destroyed: at process exit
+    // or when this library is dlclosed, so the HAL never calls into unmapped
+    // code. Being a function-local static built after the first HAL call, it
+    // is constructed after the HAL's own lazily built statics and therefore
+    // destroyed before them.
+    struct ListenerGuard
+    {
+        ~ListenerGuard()
+        {
+            AudioObjectPropertyAddress addr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, &DefaultOutputChanged, nullptr);
+        }
+    };
+    static ListenerGuard s_listenerGuard;
+    (void)s_listenerGuard;
 }
 
 // Init failure -> engine result. Transient HAL conditions (audio server not
 // running, device gone or invalid mid-init): AK_Fail, the engine tries again
 // later. Anything else: AK_NotCompatible, the engine falls back.
+// kAudioHardwareUnspecifiedError is a generic catch-all, not transient (as E_FAIL on Windows).
 AKRESULT InitFailureResult(OSStatus st)
 {
     if (st == kAudioHardwareNotRunningError || st == kAudioHardwareBadDeviceError
-        || st == kAudioHardwareBadObjectError || st == kAudioHardwareUnspecifiedError)
+        || st == kAudioHardwareBadObjectError)
         return AK_Fail;
     return AK_NotCompatible;
 }
@@ -373,18 +394,26 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     (void)bci_clock_sink::host_now_usec();
     // The listener is registered, and the generation recorded, before the
     // default device is read (as on Windows), so a change that lands while
-    // this Init runs still re-inits the sink. If the one-time registration
-    // failed, default-device changes go unnoticed (no logging here): the sink
-    // keeps playing on the device it pinned until something else re-inits it.
+    // this Init runs still re-inits the sink. While registration keeps
+    // failing (retried on each Init), default-device changes go unnoticed (no
+    // logging here): the sink keeps playing on the device it pinned until
+    // something else re-inits it.
     EnsureDefaultOutputListener();
     m_deviceGen = g_defaultOutputGen.load();
     AudioObjectPropertyAddress defAddr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioDeviceID dev = kAudioObjectUnknown;
     UInt32 dsz = sizeof(dev);
     OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &defAddr, 0, nullptr, &dsz, &dev);
-    if (st != noErr || dev == kAudioObjectUnknown)
+    if (st != noErr)
     {
-        ring.init_hresult.store(st != noErr ? (int64_t)st : (int64_t)kAudioHardwareBadDeviceError);
+        // e.g. kAudioHardwareNotRunningError while coreaudiod restarts: retry.
+        ring.init_hresult.store((int64_t)st);
+        Release();
+        return InitFailureResult(st);
+    }
+    if (dev == kAudioObjectUnknown)
+    {
+        ring.init_hresult.store((int64_t)kAudioHardwareBadDeviceError);
         Release();
         return AK_DeviceNotCompatible;   // no output device: the engine uses the dummy sink
     }

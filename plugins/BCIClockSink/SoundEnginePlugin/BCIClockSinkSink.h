@@ -99,6 +99,7 @@ private:
     long long m_iWritten;      // frames handed to WASAPI this session
     long long m_iSession;      // ring session id of this Init (0 = none)
     // Set by the device watch (system thread), read on the audio thread.
+    // Windows only now: macOS compares a process-wide generation counter instead.
     std::atomic<bool> m_deviceChanged{ false };
 #if defined(_WIN32)
     void* m_mtaCookie;              // CO_MTA_USAGE_COOKIE from CoIncrementMTAUsage
