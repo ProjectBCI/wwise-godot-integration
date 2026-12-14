@@ -45,7 +45,11 @@ Device handling:
 - Transient WASAPI failures (device invalidated / in use, audio service not
   running) return AK_Fail so the engine retries; any other failure returns
   AK_NotCompatible so the engine falls back to its default sink.
-- Non-Windows: Init returns AK_NotCompatible.
+- macOS (BROKE-301): Core Audio AUHAL default output unit fed from a lock-free
+  FIFO; the render callback stamps the device position (frames pulled before
+  each buffer at its mHostTime + output latency). A default output-device
+  change re-inits the sink the same way.
+- Other platforms (incl. iOS): Init returns AK_NotCompatible.
 
 COM: Init and Term may run on different threads, so the sink never calls
 CoInitializeEx/CoUninitialize on the caller's thread (that could force an
@@ -71,6 +75,10 @@ process MTA alive with CoIncrementMTAUsage instead.
 #include <ksmedia.h>
 #include <avrt.h>
 #pragma comment(lib, "avrt.lib")
+#endif
+
+#if defined(BCI_CLOCK_SINK_MACOS)
+#include <vector>
 #endif
 
 #include <cstring>
@@ -100,6 +108,73 @@ AKRESULT InitFailureResult(HRESULT hr)
     return AK_NotCompatible;
 }
 } // namespace
+#endif
+
+#if defined(BCI_CLOCK_SINK_MACOS)
+int64_t BCIClockSinkSink::OutputLatencyUsec(AudioDeviceID in_device)
+{
+    // Frames between the render callback's timestamp and the speaker:
+    // device latency + safety offset + the first output stream's latency,
+    // at the device's nominal rate.
+    auto u32 = [&](AudioObjectPropertySelector sel, AudioObjectPropertyScope scope) -> UInt32 {
+        AudioObjectPropertyAddress a = { sel, scope, kAudioObjectPropertyElementMain };
+        UInt32 v = 0, sz = sizeof(v);
+        return AudioObjectGetPropertyData(in_device, &a, 0, nullptr, &sz, &v) == noErr ? v : 0;
+    };
+    UInt32 frames = u32(kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput)
+        + u32(kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput);
+    AudioObjectPropertyAddress sa = { kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain };
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(in_device, &sa, 0, nullptr, &sz) == noErr && sz >= sizeof(AudioStreamID))
+    {
+        std::vector<AudioStreamID> streams(sz / sizeof(AudioStreamID));
+        if (AudioObjectGetPropertyData(in_device, &sa, 0, nullptr, &sz, streams.data()) == noErr && sz >= sizeof(AudioStreamID))
+        {
+            AudioObjectPropertyAddress la = { kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            UInt32 lat = 0, lsz = sizeof(lat);
+            if (AudioObjectGetPropertyData(streams[0], &la, 0, nullptr, &lsz, &lat) == noErr)
+                frames += lat;
+        }
+    }
+    Float64 rate = 0;
+    AudioObjectPropertyAddress ra = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 rsz = sizeof(rate);
+    if (AudioObjectGetPropertyData(in_device, &ra, 0, nullptr, &rsz, &rate) != noErr)
+        rate = 0;   // frames_to_usec returns 0 for an unknown rate
+    return bci_clock_sink::frames_to_usec((int64_t)frames, (double)rate);
+}
+
+OSStatus BCIClockSinkSink::DefaultDeviceChanged(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* in_pClient)
+{
+    ((BCIClockSinkSink*)in_pClient)->m_deviceChanged.store(true);
+    return noErr;
+}
+
+// Core Audio IO thread, real time: no locks, allocation, logging or Objective-C.
+OSStatus BCIClockSinkSink::RenderCallback(void* in_pRef, AudioUnitRenderActionFlags*, const AudioTimeStamp* in_pTime,
+    UInt32, UInt32 in_uFrames, AudioBufferList* io_pData)
+{
+    BCIClockSinkSink* self = (BCIClockSinkSink*)in_pRef;
+    // Everything pulled before this buffer has played by the moment this
+    // buffer's first frame reaches the speaker: the callback's host time plus
+    // the device's output latency. That pair is the device position.
+    if (in_pTime && (in_pTime->mFlags & kAudioTimeStampHostTimeValid))
+        self->m_pos.publish(self->m_pulled.load(std::memory_order_relaxed),
+            bci_clock_sink::host_ticks_to_usec(in_pTime->mHostTime) + self->m_latencyUsec);
+    if (!io_pData || io_pData->mNumberBuffers < 1 || !io_pData->mBuffers[0].mData)
+        return noErr;
+    float* out = (float*)io_pData->mBuffers[0].mData;   // interleaved (our stream format)
+    const UInt32 got = self->m_pFifo ? self->m_pFifo->pop(out, in_uFrames) : 0;
+    if (got < in_uFrames)
+    {
+        std::memset(out + got * self->m_uChannels, 0, sizeof(float) * self->m_uChannels * (in_uFrames - got));
+        self->m_underrun.store(true, std::memory_order_relaxed);
+    }
+    self->m_pulled.fetch_add(got, std::memory_order_relaxed);
+    if (self->m_pContext)
+        self->m_pContext->SignalAudioThread();
+    return noErr;
+}
 #endif
 
 BCIClockSinkSink::BCIClockSinkSink()
@@ -253,9 +328,87 @@ AKRESULT BCIClockSinkSink::Init(AK::IAkPluginMemAlloc* in_pAllocator, AK::IAkSin
     m_iSession = ring.session.fetch_add(1) + 1;
     ring.active.store(true);
     return AK_Success;
+#elif defined(BCI_CLOCK_SINK_MACOS)
+    bci_clock_sink::Ring& ring = bci_clock_sink::ring();
+    // Initializes the cached mach timebase here, off the real-time render
+    // thread (BCIClockSinkMath.h: the first call is not real-time safe).
+    (void)bci_clock_sink::host_now_usec();
+    m_deviceChanged.store(false);
+    // The listener starts before the default device is read, as on Windows.
+    AudioObjectPropertyAddress defAddr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    m_listening = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &defAddr, &BCIClockSinkSink::DefaultDeviceChanged, this) == noErr;
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 dsz = sizeof(dev);
+    OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &defAddr, 0, nullptr, &dsz, &dev);
+    if (st != noErr || dev == kAudioObjectUnknown)
+    {
+        ring.init_hresult.store((int64_t)st);
+        Release();
+        return AK_DeviceNotCompatible;   // no output device: the engine uses the dummy sink
+    }
+
+    // Buffer = max(2, uNumRefillsInVoice) engine frames, as on Windows.
+    AkUInt32 refills = in_pCtx->GetNumRefillsInVoice();
+    if (refills < 2)
+        refills = 2;
+    m_uBufferFrames = refills * m_uFrameSize;
+    m_pFifoStorage = (float*)AK_PLUGIN_ALLOC(in_pAllocator, sizeof(float) * m_uBufferFrames * m_uChannels);
+    if (m_pFifoStorage)
+        m_pFifo = AK_PLUGIN_NEW(in_pAllocator, bci_clock_sink::Fifo(m_pFifoStorage, m_uBufferFrames, m_uChannels));
+    if (!m_pFifoStorage || !m_pFifo)
+    {
+        Release();
+        return AK_InsufficientMemory;
+    }
+    m_pulled.store(0);
+    m_underrun.store(false);
+    m_lastPosFrames = -1;
+    m_lastPosUsec = -1;
+    m_latencyUsec = OutputLatencyUsec(dev);
+
+    AudioComponentDescription desc = {};
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    st = comp ? AudioComponentInstanceNew(comp, &m_unit) : (OSStatus)kAudioUnitErr_NoConnection;
+
+    AudioStreamBasicDescription fmt = {};
+    fmt.mSampleRate = (Float64)rate;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    fmt.mChannelsPerFrame = m_uChannels;
+    fmt.mBitsPerChannel = 32;
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerFrame = 4 * m_uChannels;
+    fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+    if (st == noErr)
+        st = AudioUnitSetProperty(m_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof(fmt));
+    AURenderCallbackStruct cb = { &BCIClockSinkSink::RenderCallback, this };
+    if (st == noErr)
+        st = AudioUnitSetProperty(m_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
+    if (st == noErr)
+        st = AudioUnitInitialize(m_unit);
+
+    // Prefill silence so the stream starts without an underrun; it counts as written.
+    m_iWritten = m_pFifo->push_silence(m_uBufferFrames);
+
+    if (st == noErr)
+        st = AudioOutputUnitStart(m_unit);
+    ring.init_hresult.store((int64_t)st);
+    if (st != noErr)
+    {
+        Release();
+        return AK_NotCompatible;   // the engine falls back to the System sink
+    }
+    ring.buffer_frames.store((int64_t)m_uBufferFrames);
+    ring.rate.store((int64_t)rate);
+    m_iSession = ring.session.fetch_add(1) + 1;
+    ring.active.store(true);
+    return AK_Success;
 #else
     (void)rate;
-    return AK_NotCompatible;   // Windows only (WASAPI); other platforms keep the System sink
+    return AK_NotCompatible;   // Windows (WASAPI) and macOS (Core Audio) only; other platforms keep the System sink
 #endif
 }
 
@@ -309,6 +462,23 @@ void BCIClockSinkSink::Release()
     if (m_pEnum) { m_pEnum->Release(); m_pEnum = nullptr; }
     if (m_mtaCookie) { CoDecrementMTAUsage((CO_MTA_USAGE_COOKIE)m_mtaCookie); m_mtaCookie = nullptr; }
 #endif
+#if defined(BCI_CLOCK_SINK_MACOS)
+    if (m_unit)
+    {
+        AudioOutputUnitStop(m_unit);   // returns once no render callback is running
+        AudioUnitUninitialize(m_unit);
+        AudioComponentInstanceDispose(m_unit);
+        m_unit = nullptr;
+    }
+    if (m_listening)
+    {
+        AudioObjectPropertyAddress defAddr = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &defAddr, &BCIClockSinkSink::DefaultDeviceChanged, this);
+        m_listening = false;
+    }
+    if (m_pFifo) { AK_PLUGIN_DELETE(m_pAllocator, m_pFifo); m_pFifo = nullptr; }
+    if (m_pFifoStorage) { AK_PLUGIN_FREE(m_pAllocator, m_pFifoStorage); m_pFifoStorage = nullptr; }
+#endif
     m_iSession = 0;
 }
 
@@ -346,6 +516,12 @@ AKRESULT BCIClockSinkSink::IsDataNeeded(AkUInt32& out_uNumFramesNeeded)
     if (padding == 0)
         m_bStarvedThisFrame = true;
     out_uNumFramesNeeded = (m_uBufferFrames - padding) / m_uFrameSize;
+#elif defined(BCI_CLOCK_SINK_MACOS)
+    if (!m_pFifo)
+        return AK_Fail;
+    if (m_pFifo->size() == 0)
+        m_bStarvedThisFrame = true;
+    out_uNumFramesNeeded = m_pFifo->space() / m_uFrameSize;
 #endif
     return AK_Success;
 }
@@ -382,6 +558,22 @@ void BCIClockSinkSink::Consume(AkAudioBuffer* in_pInputBuffer, AkRamp in_gain)
     m_pRender->ReleaseBuffer(frames, 0);
     m_iWritten += frames;
     m_bDataReady = true;
+#elif defined(BCI_CLOCK_SINK_MACOS)
+    if (!m_pFifo || in_pInputBuffer->uValidFrames == 0)
+        return;
+    const AkUInt32 frames = in_pInputBuffer->uValidFrames;
+    // Deinterleaved engine buffer (pipeline order) -> interleaved FIFO frames;
+    // missing channels are silence.
+    const AkChannelConfig cfg = in_pInputBuffer->GetChannelConfig();
+    const float* channels[8] = {};
+    AkUInt32 src = cfg.uNumChannels < m_uChannels ? (AkUInt32)cfg.uNumChannels : m_uChannels;
+    if (src > 8)
+        src = 8;
+    for (AkUInt32 c = 0; c < src; c++)
+        channels[c] = (const float*)in_pInputBuffer->GetChannel(AkAudioBuffer::StandardToPipelineIndex(cfg, c));
+    const float dg = (in_gain.fNext - in_gain.fPrev) / (float)frames;
+    m_iWritten += m_pFifo->push_deinterleaved(channels, src, frames, in_gain.fPrev, dg);
+    m_bDataReady = true;
 #else
     (void)in_pInputBuffer;
     (void)in_gain;
@@ -401,6 +593,16 @@ void BCIClockSinkSink::OnFrameEnd()
             m_iWritten += m_uFrameSize;
         }
     }
+    if (m_bStarvedThisFrame)
+        m_bStarved = true;
+    Record(m_bStarvedThisFrame);
+    m_bStarvedThisFrame = false;
+#elif defined(BCI_CLOCK_SINK_MACOS)
+    // Consume is not called for a silent frame: queue the silence ourselves.
+    if (!m_bDataReady && m_pFifo)
+        m_iWritten += m_pFifo->push_silence(m_uFrameSize);
+    if (m_underrun.exchange(false))
+        m_bStarvedThisFrame = true;
     if (m_bStarvedThisFrame)
         m_bStarved = true;
     Record(m_bStarvedThisFrame);
@@ -436,6 +638,31 @@ void BCIClockSinkSink::Record(bool starved_now)
         r.device_pos_frames = -1;
         r.device_pos_qpc_100ns = -1;
     }
+#if defined(BCI_CLOCK_SINK_IN_GAME)
+    r.sample_tick = (int64_t)AK::SoundEngine::GetSampleTick();
+#else
+    r.sample_tick = -1;
+#endif
+    r.starved = starved_now ? 1 : 0;
+    bci_clock_sink::ring().push(r);
+#elif defined(BCI_CLOCK_SINK_MACOS)
+    if (m_iSession <= 0)
+        return;
+    bci_clock_sink::Row r{};
+    r.session = (int64_t)m_iSession;
+    r.qpc_now = bci_clock_sink::host_now_usec() * 10;   // "_100ns" fields keep their unit
+    r.written_frames = (int64_t)m_iWritten;
+    r.padding_frames = m_pFifo ? (int64_t)m_pFifo->size() : -1;
+    // A read that loses the race with the render thread keeps the last good
+    // stamp (PosStamp::read: false = never published OR lost the race).
+    int64_t pos = 0, pos_usec = 0;
+    if (m_pos.read(pos, pos_usec))
+    {
+        m_lastPosFrames = pos;
+        m_lastPosUsec = pos_usec;
+    }
+    r.device_pos_frames = m_lastPosFrames;
+    r.device_pos_qpc_100ns = m_lastPosUsec >= 0 ? m_lastPosUsec * 10 : -1;
 #if defined(BCI_CLOCK_SINK_IN_GAME)
     r.sample_tick = (int64_t)AK::SoundEngine::GetSampleTick();
 #else

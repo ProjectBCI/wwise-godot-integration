@@ -452,6 +452,10 @@ elif env["platform"] == "macos":
             "CoreAudio",
              "-framework",
             "AVFoundation",
+            # ProjectBCI (BROKE-301): the BCI Clock Sink's AUHAL output
+            # (AudioComponent*, AudioUnit*, AudioOutputUnit*) lives here.
+            "-framework",
+            "AudioToolbox",
             "-Wl,-undefined,dynamic_lookup",
             "-Wl,-rpath,@loader_path",
             "-Wl,-rpath,@loader_path/../DSP",

@@ -28,6 +28,8 @@ the specific language governing permissions and limitations under the License.
 Modified by ProjectBCI (BROKE-296): BCI Clock Sink, a WASAPI shared-mode audio
 device sink for Wwise that also reports the output stream's clock. Generated
 with the Wwise plug-in scaffolding (wp.py new --sink), then filled in.
+Modified by ProjectBCI (BROKE-301): the macOS version, a Core Audio AUHAL
+(default output unit) stream reporting the same clock rows.
 *******************************************************************************/
 
 #ifndef BCIClockSinkSink_H
@@ -44,6 +46,19 @@ struct IMMDeviceEnumerator;
 struct IAudioClient;
 struct IAudioRenderClient;
 struct IAudioClock;
+#endif
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+// macOS only: the AUHAL default output unit and the HAL property API do not
+// exist on iOS, which keeps the System sink like every other platform.
+#define BCI_CLOCK_SINK_MACOS 1
+#include <AudioToolbox/AudioToolbox.h>
+#include <CoreAudio/CoreAudio.h>
+#include "BCIClockSinkFifo.h"
+#include "BCIClockSinkMath.h"
+#endif
 #endif
 
 /// See https://www.audiokinetic.com/library/edge/?source=SDK&id=soundengine__plugins__audiodevices.html
@@ -98,6 +113,25 @@ private:
     std::atomic<bool> m_bQuit{ false };   // set by Release, read by the event thread
     unsigned int m_uBufferFrames;
     unsigned long long m_uClockFreq;   // IAudioClock::GetFrequency (position units per second)
+#endif
+#if defined(BCI_CLOCK_SINK_MACOS)
+    static OSStatus RenderCallback(void* in_pRef, AudioUnitRenderActionFlags* io_pFlags, const AudioTimeStamp* in_pTime,
+        UInt32 in_uBus, UInt32 in_uFrames, AudioBufferList* io_pData);
+    static OSStatus DefaultDeviceChanged(AudioObjectID in_object, UInt32 in_count,
+        const AudioObjectPropertyAddress* in_addresses, void* in_pClient);
+    static int64_t OutputLatencyUsec(AudioDeviceID in_device);
+
+    AudioComponentInstance m_unit = nullptr;
+    float* m_pFifoStorage = nullptr;
+    bci_clock_sink::Fifo* m_pFifo = nullptr;
+    unsigned int m_uBufferFrames = 0;
+    int64_t m_latencyUsec = 0;                 // device + safety offset + stream latency
+    bool m_listening = false;
+    std::atomic<int64_t> m_pulled{ 0 };        // real FIFO frames the render callback took
+    std::atomic<bool> m_underrun{ false };     // a render callback ran short since the last frame
+    bci_clock_sink::PosStamp m_pos;            // frames played by host time (render thread -> audio thread)
+    int64_t m_lastPosFrames = -1;              // last stamp OnFrameEnd read (kept when a read loses the race)
+    int64_t m_lastPosUsec = -1;
 #endif
 };
 
